@@ -1,0 +1,17 @@
+[package]
+name = "pat-sdf-gpu"
+version = "0.1.0"
+edition = "2021"
+description = "GPU Points as Tori (PAT) SDF Engine & Non-Surface Visuals (WebGPU + Vulkan)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+anyhow = "1.0"
+bytemuck = { version = "1.25", features = ["derive"] }
+clap = { version = "4.6", features = ["derive"] }
+env_logger = "0.11"
+glam = "0.32"
+image = { version = "0.25", default-features = false, features = ["png"] }
+log = "0.4"
