@@ -196,3 +196,85 @@ public SDFSample eval_pat_sdf(
         return result;
     }
 
+    float min_d2 = best_dist_sq[0];
+    float max_d2 = best_dist_sq[0];
+    for (uint i = 1u; i < count; ++i) {
+        min_d2 = min(min_d2, best_dist_sq[i]);
+        max_d2 = max(max_d2, best_dist_sq[i]);
+    }
+    float d_min = sqrt(max(min_d2, 0.0));
+    float d_max = sqrt(max(max_d2, 0.0));
+    float shift = max(0.5 * d_max, 1e-5);
+    float lam = lambda_scale * (64.0 / shift);
+
+    float g_sum = 0.0;
+    float3 grad_term_sum = float3(0.0, 0.0, 0.0);
+    float3 r_hat_sum = float3(0.0, 0.0, 0.0);
+    float3 color_sum = float3(0.0, 0.0, 0.0);
+    float curv_sum = 0.0;
+    float w_sum = 0.0;
+
+    for (uint i = 0u; i < count; ++i) {
+        uint pid = best_idx[i];
+        float3 p_i = points_h[pid].xyz;
+        float3 diff = q - p_i;
+        float d = sqrt(max(best_dist_sq[i], 0.0));
+        float w = exp(-lam * max(d - d_min, 0.0));
+        float3 r_hat = (d > 1e-7) ? (diff / d) : float3(0.0, 0.0, 0.0);
+
+        TorusPrimitive t = tori[pid];
+        float gz;
+        float3 grad_g;
+        torus_sdf_and_grad(q, t, gz, grad_g);
+
+        g_sum += w * gz;
+        grad_term_sum += w * (grad_g - lam * r_hat * gz);
+        r_hat_sum += w * r_hat;
+        color_sum += w * t.meta.yzw;
+        curv_sum += w * t.meta.x;
+        w_sum += w;
+    }
+
+    float inv_w = 1.0 / max(w_sum, 1e-12);
+    float dist = g_sum * inv_w;
+    float3 A = grad_term_sum * inv_w;
+    float3 B = (lam * r_hat_sum) * inv_w;
+
+    result.phi = dist;
+    result.grad = A + dist * B;
+    result.color = color_sum * inv_w;
+    result.curvature = curv_sum * inv_w;
+    return result;
+}
+
+
+[[vk::binding(10, 0)]] ConstantBuffer<EvalConfig> g_cfg;
+[[vk::binding(11, 0)]] StructuredBuffer<TorusPrimitive> g_tori;
+[[vk::binding(12, 0)]] StructuredBuffer<BVHNode> g_bvh_nodes;
+[[vk::binding(13, 0)]] StructuredBuffer<float4> g_points_h;
+[[vk::binding(14, 0)]] StructuredBuffer<QueryInput> g_queries;
+[[vk::binding(15, 0)]] RWStructuredBuffer<QueryOutput> g_outputs;
+[[vk::binding(16, 0)]] RWStructuredBuffer<Atomic<uint>> g_counters;
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void eval_sdf_batch(uint3 tid : SV_DispatchThreadID) {
+    uint idx = tid.x;
+    if (idx >= g_cfg.num_queries) {
+        return;
+    }
+    float3 q = g_queries[idx].pos_pad.xyz;
+    SDFSample s = eval_pat_sdf(
+        q,
+        g_tori,
+        g_bvh_nodes,
+        g_points_h,
+        g_cfg.num_nodes,
+        g_cfg.lambda_scale,
+        g_cfg.k_neighbors
+    );
+    g_counters[0].add(1u);
+    QueryOutput out_val;
+    out_val.grad_sdf = float4(s.grad, s.phi);
+    g_outputs[idx] = out_val;
+}
