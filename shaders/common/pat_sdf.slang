@@ -83,3 +83,116 @@ void torus_sdf_and_grad(float3 q, TorusPrimitive t, out float gz, out float3 gra
     }
 }
 
+public SDFSample eval_pat_sdf(
+    float3 q,
+    StructuredBuffer<TorusPrimitive> tori,
+    StructuredBuffer<BVHNode> bvh_nodes,
+    StructuredBuffer<float4> points_h,
+    uint num_nodes,
+    float lambda_scale,
+    uint k_neighbors
+) {
+    SDFSample result;
+    result.phi = 0.0;
+    result.grad = float3(0.0, 1.0, 0.0);
+    result.color = float3(0.5, 0.5, 0.5);
+    result.curvature = 0.0;
+
+    if (num_nodes == 0u) {
+        return result;
+    }
+
+    uint k = min(max(k_neighbors, 1u), PAT_MAX_K);
+    uint best_idx[PAT_MAX_K];
+    float best_dist_sq[PAT_MAX_K];
+    uint count = 0u;
+    uint max_slot = 0u;
+    float kth_dist_sq = 1e30;
+
+    uint stack[PAT_STACK_CAP];
+    float stack_d2[PAT_STACK_CAP];
+    int sp = 0;
+    BVHNode root_node = bvh_nodes[0u];
+    stack[sp] = 0u;
+    stack_d2[sp] = point_aabb_dist_sq(q, root_node.aabb_min, root_node.aabb_max);
+    sp++;
+
+    while (sp > 0) {
+        sp--;
+        uint node_idx = stack[sp];
+        float node_d2 = stack_d2[sp];
+
+        if (count < k || node_d2 < kth_dist_sq) {
+            BVHNode node = bvh_nodes[node_idx];
+
+            if ((node.right_or_count & PAT_LEAF_BIT) != 0u) {
+                uint start = node.left_or_start;
+                uint prim_count = node.right_or_count & 0x7FFFFFFFu;
+                for (uint i = 0u; i < prim_count; ++i) {
+                    uint pid = start + i;
+                    float3 p = points_h[pid].xyz;
+                    float3 diff = q - p;
+                    float d2 = dot(diff, diff);
+
+                    if (count < k) {
+                        best_idx[count] = pid;
+                        best_dist_sq[count] = d2;
+                        if (count == 0u || d2 > best_dist_sq[max_slot]) {
+                            max_slot = count;
+                            kth_dist_sq = d2;
+                        }
+                        count++;
+                    } else if (d2 < kth_dist_sq) {
+                        best_idx[max_slot] = pid;
+                        best_dist_sq[max_slot] = d2;
+                        uint new_max_slot = 0u;
+                        float new_max_d2 = best_dist_sq[0];
+                        for (uint j = 1u; j < k; ++j) {
+                            if (best_dist_sq[j] > new_max_d2) {
+                                new_max_d2 = best_dist_sq[j];
+                                new_max_slot = j;
+                            }
+                        }
+                        max_slot = new_max_slot;
+                        kth_dist_sq = new_max_d2;
+                    }
+                }
+            } else {
+                uint left_idx = node.left_or_start;
+                uint right_idx = node.right_or_count;
+                BVHNode ln = bvh_nodes[left_idx];
+                BVHNode rn = bvh_nodes[right_idx];
+                float d2_l = point_aabb_dist_sq(q, ln.aabb_min, ln.aabb_max);
+                float d2_r = point_aabb_dist_sq(q, rn.aabb_min, rn.aabb_max);
+
+                if (d2_l < d2_r) {
+                    if ((count < k || d2_r < kth_dist_sq) && sp < int(PAT_STACK_CAP)) {
+                        stack[sp] = right_idx;
+                        stack_d2[sp] = d2_r;
+                        sp++;
+                    }
+                    if ((count < k || d2_l < kth_dist_sq) && sp < int(PAT_STACK_CAP)) {
+                        stack[sp] = left_idx;
+                        stack_d2[sp] = d2_l;
+                        sp++;
+                    }
+                } else {
+                    if ((count < k || d2_l < kth_dist_sq) && sp < int(PAT_STACK_CAP)) {
+                        stack[sp] = left_idx;
+                        stack_d2[sp] = d2_l;
+                        sp++;
+                    }
+                    if ((count < k || d2_r < kth_dist_sq) && sp < int(PAT_STACK_CAP)) {
+                        stack[sp] = right_idx;
+                        stack_d2[sp] = d2_r;
+                        sp++;
+                    }
+                }
+            }
+        }
+    }
+
+    if (count == 0u) {
+        return result;
+    }
+
