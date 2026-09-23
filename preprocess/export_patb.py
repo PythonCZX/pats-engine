@@ -225,3 +225,225 @@ class _GenericObj:
         self.state = s
 
 
+def _reconstruct_array(fn, args, np_state, _jax_state):
+    obj = fn(*args)
+    obj.__setstate__(np_state)
+    return obj
+
+
+class _PatUnpickler(pickle.Unpickler):
+    def find_class(self, m, n):
+        if (m, n) == ("flax.nnx.statelib", "State"):
+            return _State
+        if (m, n) == ("jax._src.array", "_reconstruct_array"):
+            return _reconstruct_array
+        if m.startswith(("flax", "jax")):
+            return type(n, (_GenericObj,), {})
+        return super().find_class(m, n)
+
+
+def _get_arr(node) -> np.ndarray:
+    s = node.state
+    return s["_raw_value"] if isinstance(s, dict) else s
+
+
+def _layernorm(x: np.ndarray, p: dict, eps: float = 1e-6) -> np.ndarray:
+    mean = x.mean(axis=-1, keepdims=True)
+    var = x.var(axis=-1, keepdims=True)
+    return (x - mean) / np.sqrt(var + eps) * _get_arr(p["scale"]) + _get_arr(p["bias"])
+
+
+def _gelu(x: np.ndarray) -> np.ndarray:
+    return 0.5 * x * (1.0 + np.tanh(np.sqrt(2.0 / np.pi) * (x + 0.044715 * x * x * x)))
+
+
+def _softmax(x: np.ndarray) -> np.ndarray:
+    e = np.exp(x - x.max(axis=-1, keepdims=True))
+    return e / e.sum(axis=-1, keepdims=True)
+
+
+def predict_forms_nn(
+    points: np.ndarray,
+    normals: np.ndarray,
+    model_path: Path = DEFAULT_MODEL_PATH,
+    batch_size: int = 256,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Exact pure-NumPy forward pass of the official FundamentalFormPredictor.pkl weights."""
+    with open(model_path, "rb") as f:
+        ckpt = _PatUnpickler(f).load()
+    params = ckpt["params"]
+    k_nb = int(ckpt["k_neighbors"])
+    n_heads = int(ckpt["n_heads"])
+    n_layers = int(ckpt["n_layers"])
+    embed_dim = int(ckpt["embed_dim"])
+    head_dim = embed_dim // n_heads
+    inv_sqrt_d = np.float32(1.0 / np.sqrt(float(head_dim)))
+
+    n_pts = len(points)
+    tree = cKDTree(points)
+    dists_all, idx_all = tree.query(points, k=min(k_nb, n_pts), workers=-1)
+    h_local = np.mean(dists_all[:, 1:], axis=1).astype(np.float32)
+
+    coeffs = np.zeros((n_pts, 6), dtype=np.float64)
+    ie = params["input_encoder"]["mlp"]["layers"]
+    ie_w = _get_arr(ie[0]["kernel"])
+    ie_b = _get_arr(ie[0]["bias"])
+    head_w = _get_arr(params["mlp"]["layers"][0]["kernel"])
+    head_b = _get_arr(params["mlp"]["layers"][0]["bias"])
+
+    for start in range(0, n_pts, batch_size):
+        end = min(start + batch_size, n_pts)
+        idx = idx_all[start:end]
+        pts_b = points[idx].astype(np.float32)
+        nrm_b = normals[idx].astype(np.float32)
+
+        n_hat = nrm_b / np.maximum(np.linalg.norm(nrm_b, axis=-1, keepdims=True), 1e-10)
+        c_n = n_hat[:, 0:1, :]
+        scale = np.maximum(
+            np.median(np.linalg.norm(pts_b - pts_b[:, 0:1, :], axis=-1), axis=-1),
+            1e-6,
+        ).astype(np.float32)
+        norm_pts = pts_b / scale[:, None, None]
+        s_hat, t_hat = orthonormal_basis(c_n)
+        d_n = norm_pts - norm_pts[:, 0:1, :]
+
+        feat = np.concatenate(
+            [
+                np.sum(d_n * s_hat, axis=-1, keepdims=True),
+                np.sum(d_n * t_hat, axis=-1, keepdims=True),
+                np.sum(d_n * c_n, axis=-1, keepdims=True),
+                np.sum(n_hat * s_hat, axis=-1, keepdims=True),
+                np.sum(n_hat * t_hat, axis=-1, keepdims=True),
+                np.sum(n_hat * c_n, axis=-1, keepdims=True),
+            ],
+            axis=-1,
+        ).astype(np.float32)
+
+        x = _layernorm(feat @ ie_w + ie_b, ie[1])
+        B, K, D = x.shape
+
+        for li in range(n_layers):
+            blk = params["blocks"][li]
+            h = _layernorm(x, blk["norm1"])
+            att = blk["attention"]
+            q = ((h @ _get_arr(att["query"]["kernel"]).reshape(D, D)).reshape(B, K, n_heads, head_dim) + _get_arr(att["query"]["bias"])).transpose(0, 2, 1, 3)
+            k = ((h @ _get_arr(att["key"]["kernel"]).reshape(D, D)).reshape(B, K, n_heads, head_dim) + _get_arr(att["key"]["bias"])).transpose(0, 2, 3, 1)
+            v = ((h @ _get_arr(att["value"]["kernel"]).reshape(D, D)).reshape(B, K, n_heads, head_dim) + _get_arr(att["value"]["bias"])).transpose(0, 2, 1, 3)
+            ctx = np.matmul(_softmax(np.matmul(q, k) * inv_sqrt_d), v).transpose(0, 2, 1, 3).reshape(B, K, D)
+            x = x + (ctx @ _get_arr(att["out"]["kernel"]).reshape(D, D) + _get_arr(att["out"]["bias"]))
+
+            h2 = _layernorm(x, blk["norm2"])
+            ffn = blk["ffn"]["layers"]
+            ff = _gelu(h2 @ _get_arr(ffn[0]["kernel"]) + _get_arr(ffn[0]["bias"]))
+            x = x + (ff @ _get_arr(ffn[3]["kernel"]) + _get_arr(ffn[3]["bias"]))
+
+        x = _layernorm(x, params["final_norm"])[:, 0, :]
+        c = x @ head_w + head_b
+        coeffs[start:end] = np.stack(
+            [c[:, 0] * scale, c[:, 1], c[:, 2], c[:, 3] / scale, c[:, 4] / scale, c[:, 5] / scale],
+            axis=-1,
+        )
+
+    return coeffs, h_local
+
+
+# ---------------------------------------------------------------------------
+# Torus Primitive Fitting from Fundamental Forms
+# ---------------------------------------------------------------------------
+
+def fit_tori_from_forms(
+    points: np.ndarray,
+    normals: np.ndarray,
+    coeffs: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Fit osculating tori (centers, axes, R, r_signed, kappa_max) from 6 polynomial coeffs."""
+    pts = points.astype(np.float64)
+    nrms = normals.astype(np.float64)
+    nrms = nrms / np.maximum(np.linalg.norm(nrms, axis=-1, keepdims=True), 1e-12)
+    s_hat, t_hat = orthonormal_basis(nrms)
+
+    a00 = coeffs[:, 0]
+    a01 = coeffs[:, 1]
+    a10 = coeffs[:, 2]
+    a11 = coeffs[:, 3]
+    a02 = coeffs[:, 4]
+    a20 = coeffs[:, 5]
+
+    A = np.sqrt(1.0 + a01 * a01 + a10 * a10)
+    v1 = a20 * a01 * a01 - a02 * a10 * a10 - a02 + a20
+    v2 = a11 * (a10 * a10 + 1.0) - 2.0 * a01 * a10 * a20
+    term = a02 * (a10 * a10 + 1.0) - a01 * a10 * a11 + a20 * (a01 * a01 + 1.0)
+    disc = np.sqrt(np.maximum((1.0 + a01 * a01 + a10 * a10) * (a11 * a11 - 4.0 * a02 * a20) + term * term, 1e-12))
+
+    ev_pos_0 = v1 + disc
+    ev_pos_0 = np.where(ev_pos_0 >= 0.0, np.maximum(ev_pos_0, 1e-10), np.minimum(ev_pos_0, -1e-10))
+    ev_pos = np.stack([ev_pos_0, v2], axis=-1)
+    ev_pos /= np.maximum(np.linalg.norm(ev_pos, axis=-1, keepdims=True), 1e-12)
+
+    ev_neg_1 = v2
+    ev_neg_1 = np.where(ev_neg_1 >= 0.0, np.maximum(ev_neg_1, 1e-10), np.minimum(ev_neg_1, -1e-10))
+    ev_neg = np.stack([v1 - disc, ev_neg_1], axis=-1)
+    ev_neg /= np.maximum(np.linalg.norm(ev_neg, axis=-1, keepdims=True), 1e-12)
+
+    dQds = s_hat + a10[:, None] * nrms
+    dQdt = t_hat + a01[:, None] * nrms
+    v_pos = ev_pos[:, 0:1] * dQds + ev_pos[:, 1:2] * dQdt
+    v_neg = ev_neg[:, 0:1] * dQds + ev_neg[:, 1:2] * dQdt
+    fitted_n = (nrms - a10[:, None] * s_hat - a01[:, None] * t_hat) / A[:, None]
+    fitted_n /= np.maximum(np.linalg.norm(fitted_n, axis=-1, keepdims=True), 1e-12)
+
+    I00 = 1.0 + a10 * a10
+    I01 = a10 * a01
+    I11 = 1.0 + a01 * a01
+    II00 = 2.0 * a20 / A
+    II01 = a11 / A
+    II11 = 2.0 * a02 / A
+
+    def rayleigh(ev: np.ndarray) -> np.ndarray:
+        num = ev[:, 0] ** 2 * II00 + 2.0 * ev[:, 0] * ev[:, 1] * II01 + ev[:, 1] ** 2 * II11
+        den = ev[:, 0] ** 2 * I00 + 2.0 * ev[:, 0] * ev[:, 1] * I01 + ev[:, 1] ** 2 * I11
+        den = np.where(den >= 0.0, np.maximum(den, 1e-10), np.minimum(den, -1e-10))
+        return num / den
+
+    kp = rayleigh(ev_pos)
+    kn = rayleigh(ev_neg)
+    use_pos = np.abs(kp) < np.abs(kn)
+    k_min = np.where(use_pos, kp, kn)
+    k_max = np.where(use_pos, kn, kp)
+    v_min = np.where(use_pos[:, None], v_pos, v_neg)
+    v_min /= np.maximum(np.linalg.norm(v_min, axis=-1, keepdims=True), 1e-12)
+
+    min_k = 1.0 / MAX_TORUS_RADIUS
+    k_max_safe = np.where(k_max >= 0.0, np.maximum(k_max, min_k), np.minimum(k_max, -min_k))
+    k_min_safe = np.where(k_min >= 0.0, np.maximum(k_min, min_k), np.minimum(k_min, -min_k))
+    # Guarantee |k_min_safe| <= |k_max_safe| so R >= 0
+    k_max_safe = np.where(
+        np.abs(k_max_safe) < np.abs(k_min_safe),
+        np.sign(k_max_safe) * np.abs(k_min_safe),
+        k_max_safe,
+    )
+
+    r = 1.0 / np.abs(k_max_safe)
+    R = 1.0 / np.abs(k_min_safe) - np.sign(k_max_safe * k_min_safe) * r
+    R = np.maximum(R, 0.0)
+    s = np.where(k_max_safe < 0.0, 1.0, -1.0)
+
+    # Exact center of osculating minor/major circle along principal normal:
+    # p_i + a00 * n_i + (1.0 / kappa_min) * normal handles all 4 curvature sign combinations cleanly.
+    centers = pts + a00[:, None] * nrms + (1.0 / k_min_safe)[:, None] * fitted_n
+    axis = np.cross(fitted_n, v_min)
+    axis /= np.maximum(np.linalg.norm(axis, axis=-1, keepdims=True), 1e-12)
+
+    return (
+        centers.astype(np.float32),
+        axis.astype(np.float32),
+        R.astype(np.float32),
+        (s * r).astype(np.float32),
+        k_max_safe.astype(np.float32),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 30-bit Morton Sorting + Flat Linear BVH Builder
+# ---------------------------------------------------------------------------
+
