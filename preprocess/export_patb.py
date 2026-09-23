@@ -125,3 +125,103 @@ def orthonormal_basis(n: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     return s_hat, t_hat
 
 
+def predict_forms_monge_jet(
+    points: np.ndarray,
+    normals: np.ndarray,
+    k_neighbors: int = 48,
+    chunk_size: int = 50_000,
+    normal_weight: float = 0.25,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Vectorized normal-regularized weighted Monge-jet regression over k-NN neighborhoods."""
+    n_pts = len(points)
+    k = min(k_neighbors, n_pts)
+    tree = cKDTree(points)
+    dists_all, idx_all = tree.query(points, k=k, workers=-1)
+    h_local = np.mean(dists_all[:, 1:], axis=1).astype(np.float32)
+
+    coeffs = np.zeros((n_pts, 6), dtype=np.float64)
+    reg_eye = 1e-7 * np.eye(6, dtype=np.float64)[None, :, :]
+
+    for start in range(0, n_pts, chunk_size):
+        end = min(start + chunk_size, n_pts)
+        idx = idx_all[start:end]
+        pts_b = points[idx].astype(np.float64)
+        nrm_b = normals[idx].astype(np.float64)
+        c_p = pts_b[:, 0:1, :]
+        c_n = nrm_b[:, 0:1, :]
+        c_n = c_n / np.maximum(np.linalg.norm(c_n, axis=-1, keepdims=True), 1e-12)
+
+        s_hat, t_hat = orthonormal_basis(c_n)
+        diff = pts_b - c_p
+        S = np.sum(diff * s_hat, axis=-1)
+        T = np.sum(diff * t_hat, axis=-1)
+        H = np.sum(diff * c_n, axis=-1)
+
+        scale = np.maximum(np.max(np.sqrt(S * S + T * T), axis=-1, keepdims=True), 1e-6)
+        Sn = S / scale
+        Tn = T / scale
+        Hn = H / scale
+
+        # Gaussian radial weights on local patch
+        r2 = Sn * Sn + Tn * Tn
+        w = np.exp(-2.0 * r2)  # (B, K)
+
+        # Height equations: Hn = a00 + a01*Tn + a10*Sn + a11*Sn*Tn + a02*Tn^2 + a20*Sn^2
+        ones = np.ones_like(Sn)
+        zeros = np.zeros_like(Sn)
+        A_h = np.stack([ones, Tn, Sn, Sn * Tn, Tn * Tn, Sn * Sn], axis=-1)  # (B, K, 6)
+
+        # Normal derivative equations where neighbor normal aligns with center normal
+        ns = np.sum(nrm_b * s_hat, axis=-1)
+        nt = np.sum(nrm_b * t_hat, axis=-1)
+        nn = np.sum(nrm_b * c_n, axis=-1)
+        valid_n = nn > 0.35
+        nn_safe = np.where(valid_n, nn, 1.0)
+        slope_s = np.where(valid_n, -ns / nn_safe, 0.0)
+        slope_t = np.where(valid_n, -nt / nn_safe, 0.0)
+        wn = np.where(valid_n, normal_weight * w, 0.0)
+
+        # dQ/dSn = a10 + a11*Tn + 2*a20*Sn
+        A_ns = np.stack([zeros, zeros, ones, Tn, zeros, 2.0 * Sn], axis=-1)
+        # dQ/dTn = a01 + a11*Sn + 2*a02*Tn
+        A_nt = np.stack([zeros, ones, zeros, Sn, 2.0 * Tn, zeros], axis=-1)
+
+        wA_h = A_h * w[:, :, None]
+        wA_ns = A_ns * wn[:, :, None]
+        wA_nt = A_nt * wn[:, :, None]
+
+        ATA = (
+            np.einsum("bki,bkj->bij", wA_h, A_h)
+            + np.einsum("bki,bkj->bij", wA_ns, A_ns)
+            + np.einsum("bki,bkj->bij", wA_nt, A_nt)
+            + reg_eye
+        )
+        ATb = (
+            np.einsum("bki,bk->bi", wA_h, Hn)
+            + np.einsum("bki,bk->bi", wA_ns, slope_s)
+            + np.einsum("bki,bk->bi", wA_nt, slope_t)
+        )
+        c = np.linalg.solve(ATA, ATb[..., None])[..., 0]
+        sc = scale[:, 0]
+        coeffs[start:end] = np.stack(
+            [c[:, 0] * sc, c[:, 1], c[:, 2], c[:, 3] / sc, c[:, 4] / sc, c[:, 5] / sc],
+            axis=-1,
+        )
+
+    return coeffs, h_local
+
+
+class _State(dict):
+    def __setstate__(self, s):
+        if isinstance(s, dict):
+            self.update(s.get("_mapping", s))
+
+
+class _GenericObj:
+    def __init__(self, *a, **kw):
+        pass
+
+    def __setstate__(self, s):
+        self.state = s
+
+
