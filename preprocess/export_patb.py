@@ -96,3 +96,32 @@ def read_ply(path: Path) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
             raise ValueError(f"Unsupported PLY format '{fmt}' in {path}")
 
 
+def estimate_normals_pca(pts: np.ndarray, k: int = 16) -> np.ndarray:
+    tree = cKDTree(pts)
+    _, idx = tree.query(pts, k=min(k, len(pts)))
+    nbrs = pts[idx]
+    centered = nbrs - nbrs.mean(axis=1, keepdims=True)
+    cov = np.einsum("bki,bkj->bij", centered, centered)
+    _, vecs = np.linalg.eigh(cov)
+    nrms = vecs[:, :, 0]
+    nrms /= np.maximum(np.linalg.norm(nrms, axis=-1, keepdims=True), 1e-8)
+    return nrms.astype(np.float32)
+
+
+# ---------------------------------------------------------------------------
+# Fundamental Form Predictors
+# ---------------------------------------------------------------------------
+
+def orthonormal_basis(n: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    n_hat = n / np.maximum(np.linalg.norm(n, axis=-1, keepdims=True), 1e-10)
+    u = np.where(
+        np.abs(n_hat[..., :1]) > 0.9,
+        np.array([0.0, 1.0, 0.0], dtype=n.dtype),
+        np.array([1.0, 0.0, 0.0], dtype=n.dtype),
+    )
+    s = np.cross(n_hat, u)
+    s_hat = s / np.maximum(np.linalg.norm(s, axis=-1, keepdims=True), 1e-10)
+    t_hat = np.cross(n_hat, s_hat)
+    return s_hat, t_hat
+
+
