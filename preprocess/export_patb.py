@@ -18,7 +18,7 @@ DEFAULT_MODEL_PATH = Path(__file__).resolve().parent / "models" / "FundamentalFo
 PATB_MAGIC = b"PATB"
 PATB_VERSION = 1
 LEAF_SIZE = 8
-MAX_TORUS_RADIUS = 50.0
+MAX_TORUS_RADIUS = 25.0
 
 
 # ---------------------------------------------------------------------------
@@ -447,3 +447,218 @@ def fit_tori_from_forms(
 # 30-bit Morton Sorting + Flat Linear BVH Builder
 # ---------------------------------------------------------------------------
 
+def morton3d_codes(points: np.ndarray, bbox_min: np.ndarray, bbox_max: np.ndarray) -> np.ndarray:
+    extent = np.maximum(bbox_max - bbox_min, 1e-6)
+    normed = np.clip((points - bbox_min) / extent, 0.0, 1.0 - 1e-6)
+    q = (normed * 1024.0).astype(np.uint32)
+
+    def expand_bits(v: np.ndarray) -> np.ndarray:
+        v = (v | (v << 16)) & 0x030000FF
+        v = (v | (v << 8)) & 0x0300F00F
+        v = (v | (v << 4)) & 0x030C30C3
+        v = (v | (v << 2)) & 0x09249249
+        return v
+
+    return (expand_bits(q[:, 0]) << 2) | (expand_bits(q[:, 1]) << 1) | expand_bits(q[:, 2])
+
+
+def build_flat_lbvh(points: np.ndarray, morton: np.ndarray, leaf_size: int = LEAF_SIZE) -> np.ndarray:
+    """Build flat LBVH over Morton-sorted points.
+
+    Node layout (32 bytes = 8 float32/uint32):
+      [aabb_min.x, aabb_min.y, aabb_min.z, left_or_start (u32),
+       aabb_max.x, aabb_max.y, aabb_max.z, right_or_count (u32)]
+    If right_or_count & 0x80000000 != 0 -> leaf with count = right_or_count & 0x7FFFFFFF.
+    """
+    n = len(points)
+    nodes = []
+    # Iterative build stack of (node_idx, start, end)
+    nodes.append([0.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0])
+    stack = [(0, 0, n)]
+
+    while stack:
+        node_idx, start, end = stack.pop()
+        sub = points[start:end]
+        bmin = sub.min(axis=0)
+        bmax = sub.max(axis=0)
+        count = end - start
+
+        if count <= leaf_size:
+            nodes[node_idx] = [
+                float(bmin[0]), float(bmin[1]), float(bmin[2]), int(start),
+                float(bmax[0]), float(bmax[1]), float(bmax[2]), int(0x80000000 | count),
+            ]
+            continue
+
+        # Find Morton split using highest differing bit between morton[start] and morton[end - 1]
+        first_code = int(morton[start])
+        last_code = int(morton[end - 1])
+        if first_code == last_code:
+            split = (start + end) // 2
+        else:
+            diff_bit = (first_code ^ last_code).bit_length() - 1
+            mask = 1 << diff_bit
+            lo, hi = start, end - 1
+            while lo + 1 < hi:
+                mid = (lo + hi) // 2
+                if (int(morton[mid]) & mask) == 0:
+                    lo = mid
+                else:
+                    hi = mid
+            split = lo + 1
+            if split <= start or split >= end:
+                split = (start + end) // 2
+
+        left_idx = len(nodes)
+        nodes.append([0.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0])
+        right_idx = len(nodes)
+        nodes.append([0.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0])
+
+        nodes[node_idx] = [
+            float(bmin[0]), float(bmin[1]), float(bmin[2]), left_idx,
+            float(bmax[0]), float(bmax[1]), float(bmax[2]), right_idx,
+        ]
+        stack.append((right_idx, split, end))
+        stack.append((left_idx, start, split))
+
+    dt = np.dtype([
+        ("min_x", "<f4"), ("min_y", "<f4"), ("min_z", "<f4"), ("left_or_start", "<u4"),
+        ("max_x", "<f4"), ("max_y", "<f4"), ("max_z", "<f4"), ("right_or_count", "<u4"),
+    ])
+    arr = np.empty(len(nodes), dtype=dt)
+    for i, nd in enumerate(nodes):
+        arr[i] = tuple(nd)
+    return arr
+
+
+def export_patb(
+    ply_path: Path,
+    out_path: Path,
+    fitter: str = "monge-jet",
+    model_path: Path = DEFAULT_MODEL_PATH,
+    subsample: float = 1.0,
+    noise_sigma: float = 0.0,
+    seed: int = 42,
+) -> dict:
+    t0 = time.time()
+    points, normals, colors = read_ply(ply_path)
+    rng = np.random.default_rng(seed)
+
+    if subsample < 1.0:
+        keep_n = max(64, int(round(len(points) * subsample)))
+        keep_idx = rng.choice(len(points), size=keep_n, replace=False)
+        points = points[keep_idx]
+        normals = normals[keep_idx]
+        if colors is not None:
+            colors = colors[keep_idx]
+
+    if noise_sigma > 0.0:
+        points = (points + rng.normal(0.0, noise_sigma, size=points.shape)).astype(np.float32)
+
+    if fitter == "nn":
+        coeffs, h_local = predict_forms_nn(points, normals, model_path=model_path)
+    elif fitter == "monge-jet":
+        coeffs, h_local = predict_forms_monge_jet(points, normals)
+    else:
+        raise ValueError(f"Unknown fitter: {fitter}")
+
+    centers, axes, major_r, minor_r, kappa_max = fit_tori_from_forms(points, normals, coeffs)
+
+    bbox_min = points.min(axis=0).astype(np.float32)
+    bbox_max = points.max(axis=0).astype(np.float32)
+    morton = morton3d_codes(points, bbox_min, bbox_max)
+    order = np.argsort(morton, kind="mergesort")
+
+    points = points[order]
+    normals = normals[order]
+    centers = centers[order]
+    axes = axes[order]
+    major_r = major_r[order]
+    minor_r = minor_r[order]
+    h_local = h_local[order]
+    kappa_max = kappa_max[order]
+    morton_sorted = morton[order]
+    if colors is not None:
+        colors = colors[order]
+    else:
+        # Derive rich normal-based iridescent albedo if PLY has no RGB
+        colors = np.clip(0.5 + 0.45 * normals, 0.05, 0.98).astype(np.float32)
+
+    bvh_nodes = build_flat_lbvh(points, morton_sorted, leaf_size=LEAF_SIZE)
+    h_max = float(np.max(h_local))
+    n_tori = len(points)
+    n_nodes = len(bvh_nodes)
+
+    # Pack TorusPrimitive array (64 bytes each = 16 float32)
+    tori_buf = np.empty((n_tori, 16), dtype="<f4")
+    tori_buf[:, 0:3] = centers
+    tori_buf[:, 3] = major_r
+    tori_buf[:, 4:7] = axes
+    tori_buf[:, 7] = minor_r
+    tori_buf[:, 8:11] = normals
+    tori_buf[:, 11] = h_local
+    tori_buf[:, 12] = np.tanh(0.15 * kappa_max)
+    tori_buf[:, 13:16] = colors
+
+    # Pack points_h buffer (16 bytes each = 4 float32)
+    pts_h_buf = np.empty((n_tori, 4), dtype="<f4")
+    pts_h_buf[:, 0:3] = points
+    pts_h_buf[:, 3] = h_local
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    header = struct.pack(
+        "<4sIII3ff3ff4I",
+        PATB_MAGIC,
+        PATB_VERSION,
+        n_tori,
+        n_nodes,
+        float(bbox_min[0]), float(bbox_min[1]), float(bbox_min[2]), h_max,
+        float(bbox_max[0]), float(bbox_max[1]), float(bbox_max[2]), 1.0,
+        0, 0, 0, 0,
+    )
+    assert len(header) == 64
+
+    with open(out_path, "wb") as f:
+        f.write(header)
+        f.write(tori_buf.tobytes())
+        f.write(bvh_nodes.tobytes())
+        f.write(pts_h_buf.tobytes())
+
+    elapsed = time.time() - t0
+    stats = {
+        "input": str(ply_path),
+        "output": str(out_path),
+        "fitter": fitter,
+        "num_tori": n_tori,
+        "num_bvh_nodes": n_nodes,
+        "h_max": h_max,
+        "elapsed_s": round(elapsed, 3),
+    }
+    print(f"Exported {out_path} ({n_tori} tori, {n_nodes} BVH nodes, {elapsed:.2f}s)")
+    return stats
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Convert .ply point cloud into GPU .patb asset.")
+    parser.add_argument("input_ply", type=Path)
+    parser.add_argument("output_patb", type=Path)
+    parser.add_argument("--fitter", choices=["monge-jet", "nn"], default="monge-jet")
+    parser.add_argument("--model", type=Path, default=DEFAULT_MODEL_PATH)
+    parser.add_argument("--subsample", type=float, default=1.0)
+    parser.add_argument("--noise-sigma", type=float, default=0.0)
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args()
+
+    export_patb(
+        args.input_ply,
+        args.output_patb,
+        fitter=args.fitter,
+        model_path=args.model,
+        subsample=args.subsample,
+        noise_sigma=args.noise_sigma,
+        seed=args.seed,
+    )
+
+
+if __name__ == "__main__":
+    main()
