@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 
 
-SPHERE_RADIUS = 0.6
+SPHERE_RADIUS = 0.5
 TORUS_MAJOR_R = 0.5
 TORUS_MINOR_R = 0.2
 
@@ -166,3 +166,56 @@ def save_gt_json(
         json.dump(payload, f)
 
 
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Generate frozen analytical GT fixtures.")
+    parser.add_argument("--out-dir", type=Path, default=Path("data/fixtures"))
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args()
+
+    rng = np.random.default_rng(args.seed)
+    out_dir: Path = args.out_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # 100k point clouds for sphere and torus
+    sp_pts_100k, sp_nrm_100k = sample_sphere(100_000, rng)
+    write_binary_ply(out_dir / "sphere_100k.ply", sp_pts_100k, sp_nrm_100k)
+
+    tr_pts_100k, tr_nrm_100k = sample_torus(100_000, rng)
+    write_binary_ply(out_dir / "torus_100k.ply", tr_pts_100k, tr_nrm_100k)
+
+    # 50k and 500k clouds for sub-linear scaling check
+    sp_pts_50k, sp_nrm_50k = sample_sphere(50_000, rng)
+    write_binary_ply(out_dir / "sphere_50k.ply", sp_pts_50k, sp_nrm_50k)
+
+    sp_pts_500k, sp_nrm_500k = sample_sphere(500_000, rng)
+    write_binary_ply(out_dir / "sphere_500k.ply", sp_pts_500k, sp_nrm_500k)
+
+    # 10k and 100k ground truth queries for sphere and torus
+    for count, suffix in [(10_000, "10k"), (100_000, "100k")]:
+        q_sp = sample_valid_queries("sphere", count, rng)
+        sdf_sp, grad_sp = eval_sphere_gt(q_sp)
+        save_gt_json(
+            out_dir / f"sphere_gt_{suffix}.json",
+            "sphere",
+            {"radius": SPHERE_RADIUS},
+            q_sp,
+            sdf_sp,
+            grad_sp,
+        )
+
+        q_tr = sample_valid_queries("torus", count, rng)
+        sdf_tr, grad_tr = eval_torus_gt(q_tr)
+        save_gt_json(
+            out_dir / f"torus_gt_{suffix}.json",
+            "torus",
+            {"major_r": TORUS_MAJOR_R, "minor_r": TORUS_MINOR_R},
+            q_tr,
+            sdf_tr,
+            grad_tr,
+        )
+
+    print(f"Generated frozen analytical GT fixtures in {out_dir}")
+
+
+if __name__ == "__main__":
+    main()
