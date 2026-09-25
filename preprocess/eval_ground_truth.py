@@ -78,7 +78,7 @@ def eval_pat_cpu(
     return dist, grad
 
 
-def compute_metrics(pred_sdf: np.ndarray, pred_grad: np.ndarray, gt_sdf: np.ndarray, gt_grad: np.ndarray) -> Dict[str, float]:
+def calc_metrics(pred_sdf: np.ndarray, pred_grad: np.ndarray, gt_sdf: np.ndarray, gt_grad: np.ndarray) -> Dict[str, float]:
     rmse = float(np.sqrt(np.mean((pred_sdf - gt_sdf) ** 2)))
     mae = float(np.mean(np.abs(pred_sdf - gt_sdf)))
     gnorm = np.linalg.norm(pred_grad, axis=1)
@@ -92,3 +92,47 @@ def compute_metrics(pred_sdf: np.ndarray, pred_grad: np.ndarray, gt_sdf: np.ndar
     }
 
 
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Verify PAT SDF ground-truth accuracy and density-shift stress tests.")
+    parser.add_argument("--fixtures-dir", type=Path, default=Path("data/fixtures"))
+    parser.add_argument("--patb-dir", type=Path, default=Path("data/patb"))
+    parser.add_argument("--out-json", type=Path, default=Path("data/patb/eval_stress_report.json"))
+    args = parser.parse_args()
+
+    args.patb_dir.mkdir(parents=True, exist_ok=True)
+    report: Dict[str, dict] = {}
+
+    for shape in ["sphere", "torus"]:
+        ply_path = args.fixtures_dir / f"{shape}_100k.ply"
+        patb_path = args.patb_dir / f"{shape}_100k.patb"
+        export_patb(ply_path, patb_path, fitter="monge-jet")
+
+        with open(args.fixtures_dir / f"{shape}_gt_100k.json", "r", encoding="utf-8") as f:
+            gt = json.load(f)
+        queries = np.array(gt["queries"], dtype=np.float32)
+        gt_sdf = np.array(gt["sdf"], dtype=np.float32)
+        gt_grad = np.array(gt["grad"], dtype=np.float32)
+
+        tori, pts, _ = load_patb(patb_path)
+        pred_sdf, pred_grad = eval_pat_cpu(tori, pts, queries)
+        report[f"{shape}_100k_clean"] = compute_metrics(pred_sdf, pred_grad, gt_sdf, gt_grad)
+
+        # Density-shift stress tests: 50% and 25% subsampling + Gaussian noise (sigma = 0.002)
+        for pct, frac in [("50pct", 0.5), ("25pct", 0.25)]:
+            stress_patb = args.patb_dir / f"{shape}_{pct}_noisy.patb"
+            export_patb(ply_path, stress_patb, fitter="monge-jet", subsample=frac, noise_sigma=0.002)
+            stori, spts, _ = load_patb(stress_patb)
+            spred_sdf, spred_grad = eval_pat_cpu(stori, spts, queries)
+            report[f"{shape}_{pct}_sigma0.002"] = compute_metrics(spred_sdf, spred_grad, gt_sdf, gt_grad)
+
+    # Also export 50k and 500k sphere clouds for GPU scaling check
+    for tag in ["50k", "500k"]:
+        export_patb(args.fixtures_dir / f"sphere_{tag}.ply", args.patb_dir / f"sphere_{tag}.patb", fitter="monge-jet")
+
+    with open(args.out_json, "w", encoding="utf-8") as f:
+        json.dump(report, f, indent=2)
+    print(json.dumps(report, indent=2))
+
+
+if __name__ == "__main__":
+    main()
