@@ -305,3 +305,18 @@ fn eval_pat_fixture_on_gpu(fixture_path: &Path) -> (f64, f64) {
 }
 
 #[test]
+fn test_analytical_sphere_and_torus_sdf_accuracy() {
+    let (sphere_rmse, sphere_eik) = eval_pat_fixture_on_gpu(Path::new("data/fixtures/sphere_gt_10k.json"));
+    assert!(
+        sphere_rmse < 1e-3,
+        "sphere RMSE {sphere_rmse} >= 1e-3 (expected fail until LBVH + Torus SDF kernel works)"
+    );
+    assert!(
+        sphere_eik < 0.05,
+        "sphere eikonality error {sphere_eik} >= 0.05"
+    );
+
+    let (torus_rmse, torus_eik) = eval_pat_fixture_on_gpu(Path::new("data/fixtures/torus_gt_10k.json"));
+    assert!(torus_rmse < 1e-3, "torus RMSE {torus_rmse} >= 1e-3");
+    assert!(torus_eik < 0.05, "torus eikonality error {torus_eik} >= 0.05");
+}
