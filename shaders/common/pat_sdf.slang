@@ -219,6 +219,7 @@ public SDFSample eval_pat_sdf(
         float3 p_i = points_h[pid].xyz;
         float3 diff = q - p_i;
         float d = sqrt(max(best_dist_sq[i], 0.0));
+        // Shifting exponent by d_min cancels identically in normalized blend & avoids f32 underflow.
         float w = exp(-lam * max(d - d_min, 0.0));
         float3 r_hat = (d > 1e-7) ? (diff / d) : float3(0.0, 0.0, 0.0);
 
