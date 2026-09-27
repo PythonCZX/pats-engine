@@ -75,3 +75,33 @@ float3 potential_vec(float3 p) {
     );
 }
 
+public float3 curl_noise(float3 p) {
+    const float eps = 0.01;
+    const float inv2e = 0.5 / eps;
+
+    float3 px1 = potential_vec(p + float3(eps, 0.0, 0.0));
+    float3 px0 = potential_vec(p - float3(eps, 0.0, 0.0));
+    float3 py1 = potential_vec(p + float3(0.0, eps, 0.0));
+    float3 py0 = potential_vec(p - float3(0.0, eps, 0.0));
+    float3 pz1 = potential_vec(p + float3(0.0, 0.0, eps));
+    float3 pz0 = potential_vec(p - float3(0.0, 0.0, eps));
+
+    float dFz_dy = (py1.z - py0.z) * inv2e;
+    float dFy_dz = (pz1.y - pz0.y) * inv2e;
+    float dFx_dz = (pz1.x - pz0.x) * inv2e;
+    float dFz_dx = (px1.z - px0.z) * inv2e;
+    float dFy_dx = (px1.y - px0.y) * inv2e;
+    float dFx_dy = (py1.x - py0.x) * inv2e;
+
+    return float3(dFz_dy - dFy_dz, dFx_dz - dFz_dx, dFy_dx - dFx_dy);
+}
+
+[[vk::binding(20, 0)]] RWStructuredBuffer<float4> g_noise_out;
+
+// Curl-noise pass
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void noise_probe(uint3 tid : SV_DispatchThreadID) {
+    float3 p = float3(float(tid.x) * 0.05, 0.3, -0.7);
+    g_noise_out[tid.x] = float4(curl_noise(p), snoise3d(p));
+}
