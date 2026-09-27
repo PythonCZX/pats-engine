@@ -1,5 +1,7 @@
 /target/
 /pkg/
 /dist/
+*.png
+qa_report.json
 __pycache__/
 *.pyc
