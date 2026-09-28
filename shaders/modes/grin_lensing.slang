@@ -44,7 +44,7 @@ float3 sample_hdri(float3 dir) {
 
     // High-contrast dark architectural studio HDRI (#07090D-#0B0E14 floor) for unmistakable ray bending
     float3 zenith = float3(0.003, 0.006, 0.014);
-    float3 horizon = float3(0.018, 0.030, 0.062);
+    float3 horizon = float3(0.025, 0.042, 0.085);
     float3 nadir = float3(0.002, 0.003, 0.006);
     float3 sky = (y >= 0.0)
         ? lerp(horizon, zenith, pow(clamp(y, 0.0, 1.0), 0.55))
@@ -83,3 +83,155 @@ bool intersect_aabb(float3 ro, float3 rd, float3 bmin, float3 bmax, out float t_
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
+void grin_init(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= g_params.width || tid.y >= g_params.height) {
+        return;
+    }
+    uint idx = tid.y * g_params.width + tid.x;
+    float2 uv = (float2(tid.xy) + 0.5) / float2(float(g_params.width), float(g_params.height));
+    float2 ndc = uv * 2.0 - 1.0;
+    ndc.y = -ndc.y;
+
+    float3 ro = g_params.cam_pos.xyz;
+    float3 rd = normalize(g_params.cam_fwd.xyz + ndc.x * g_params.cam_right.xyz + ndc.y * g_params.cam_up.xyz);
+
+    float3 bmin = g_params.bbox_min_tau.xyz - float3(0.28, 0.28, 0.28);
+    float3 bmax = g_params.bbox_max_pad.xyz + float3(0.28, 0.28, 0.28);
+
+    GrinRayState st;
+    float t_near, t_far;
+    if (!intersect_aabb(ro, rd, bmin, bmax, t_near, t_far)) {
+        st.pos_rem = float4(ro, -1.0);
+        st.mom_caustic = float4(rd, 0.0);
+        st.tint_minphi = float4(1.0, 1.0, 1.0, 1e6);
+        st.exit_flags = float4(0.0, 0.0, 0.0, 0.0);
+        g_states[idx] = st;
+        g_rgb_accum[idx] = float4(sample_hdri(rd), 0.0);
+        return;
+    }
+
+    float t_start = max(t_near, 0.0);
+    float max_dist = max(t_far - t_start, 0.20);
+    float3 entry_x = ro + rd * t_start;
+
+    if (g_params.channel_id == 0u) {
+        SDFSample s0 = eval_pat_sdf(
+            entry_x, g_tori, g_bvh_nodes, g_points_h,
+            g_params.num_nodes, g_params.lambda_scale, g_params.k_neighbors
+        );
+        g_counters[0].add(1u);
+        float alpha_c = g_params.alpha * g_params.channel_scale;
+        float n0 = 1.0 + alpha_c * exp(-g_params.beta * abs(s0.phi));
+        st.pos_rem = float4(entry_x, max_dist);
+        st.mom_caustic = float4(rd * n0, 0.0);
+        st.tint_minphi = float4(s0.color, abs(s0.phi));
+        st.exit_flags = float4(0.0, 0.0, 0.0, 1.0);
+        g_states[idx] = st;
+        g_rgb_accum[idx] = float4(0.0, 0.0, 0.0, 0.0);
+    } else {
+        GrinRayState prev = g_states[idx];
+        if (prev.tint_minphi.w >= g_params.bbox_min_tau.w) {
+            st = prev;
+            st.pos_rem.w = -1.0;
+            g_states[idx] = st;
+            return;
+        }
+        st.pos_rem = float4(entry_x, max_dist);
+        st.mom_caustic = float4(rd, 0.0);
+        st.tint_minphi = prev.tint_minphi;
+        st.exit_flags = float4(0.0, 0.0, 0.0, 1.0);
+        g_states[idx] = st;
+    }
+}
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void grin_step(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= g_params.width || tid.y >= g_params.height) {
+        return;
+    }
+    uint idx = tid.y * g_params.width + tid.x;
+    GrinRayState st = g_states[idx];
+    if (st.pos_rem.w <= 0.0) {
+        return;
+    }
+
+    float3 x = st.pos_rem.xyz;
+    float3 p = st.mom_caustic.xyz;
+
+    SDFSample s = eval_pat_sdf(
+        x, g_tori, g_bvh_nodes, g_points_h,
+        g_params.num_nodes, g_params.lambda_scale, g_params.k_neighbors
+    );
+    g_counters[0].add(1u);
+
+    float abs_phi = abs(s.phi);
+    if (abs_phi < st.tint_minphi.w) {
+        st.tint_minphi = float4(s.color, abs_phi);
+    }
+
+    float alpha_c = g_params.alpha * g_params.channel_scale;
+    float beta = g_params.beta;
+    float e = exp(-beta * abs_phi);
+    float n = 1.0 + alpha_c * e;
+    float sgn_phi = (s.phi >= 0.0) ? 1.0 : -1.0;
+    float3 grad_n = (-alpha_c * beta * e * sgn_phi) * s.grad;
+
+    float ds = clamp(max(abs_phi * 0.45, g_params.step_size), g_params.step_size, 0.16);
+    float3 p_half = p + 0.5 * ds * grad_n;
+    float3 x_next = x + ds * (p_half / n);
+    float3 p_next = p + ds * grad_n;
+
+    st.pos_rem = float4(x_next, st.pos_rem.w - ds);
+    st.mom_caustic = float4(p_next, st.mom_caustic.w + length(p_next - p));
+    g_states[idx] = st;
+}
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void grin_channel_store(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= g_params.width || tid.y >= g_params.height) {
+        return;
+    }
+    uint idx = tid.y * g_params.width + tid.x;
+    GrinRayState st = g_states[idx];
+    if (st.exit_flags.w < 0.5) {
+        return;
+    }
+    float3 col = sample_hdri(normalize(st.mom_caustic.xyz));
+    float4 acc = g_rgb_accum[idx];
+    if (g_params.channel_id == 0u) {
+        acc = float4(col, st.mom_caustic.w);
+    } else if (g_params.channel_id == 1u && st.tint_minphi.w < g_params.bbox_min_tau.w) {
+        acc.r = col.r + st.mom_caustic.w * 0.22;
+    } else if (g_params.channel_id == 2u && st.tint_minphi.w < g_params.bbox_min_tau.w) {
+        acc.b = col.b + st.mom_caustic.w * 0.22;
+    }
+    g_rgb_accum[idx] = acc;
+}
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void grin_shade(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= g_params.width || tid.y >= g_params.height) {
+        return;
+    }
+    uint idx = tid.y * g_params.width + tid.x;
+    GrinRayState st = g_states[idx];
+    float4 acc = g_rgb_accum[idx];
+
+    float3 hdr_col = acc.rgb;
+    if (st.exit_flags.w >= 0.5) {
+        float min_phi = st.tint_minphi.w;
+        float caustic_g = acc.w;
+        float rim_fresnel = exp(-min_phi * 28.0) * (0.04 + 0.30 * caustic_g);
+        if (g_params.dispersion > 0.5 && min_phi < g_params.bbox_min_tau.w) {
+            hdr_col += float3(0.0, caustic_g * 0.16, 0.0)
+                + float3(0.28, 0.72, 1.0) * rim_fresnel;
+        } else {
+            hdr_col += float3(0.25, 0.62, 1.0) * (caustic_g * 0.18 + rim_fresnel);
+        }
+    }
+
+    g_out_hdr.Store(tid.xy, float4(hdr_col, 1.0));
+}
