@@ -124,7 +124,7 @@ impl Default for SceneParams {
             grin_beta: 5.5,
             grin_tau: 0.16,
             grin_step_size: 0.035,
-            grin_max_steps: 24,
+            grin_max_steps: 32,
             ribbon_particles: 32_768,
             ribbon_width: 0.009,
             ribbon_dt: 0.016,
@@ -327,3 +327,92 @@ impl PatRenderer {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    pub fn render_to_rgba8(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        asset: &PatGpuAsset,
+        camera: &CameraState,
+        params: &SceneParams,
+        ribbon_substeps: u32,
+    ) -> Vec<u8> {
+        let (w, h) = self.size;
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("headless_rgba_target"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.composite.target_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        self.render_frame(
+            device,
+            queue,
+            asset,
+            &view,
+            camera,
+            params,
+            ribbon_substeps,
+            true,
+        );
+
+        let bpr = ((w * 4 + 255) / 256) * 256;
+        let readback_size = (bpr * h) as u64;
+        let readback_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("headless_png_readback"),
+            size: readback_size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("copy_rgba_encoder"),
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback_buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bpr),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(encoder.finish()));
+
+        let slice = readback_buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let _ = rx.recv();
+
+        let view_data = slice.get_mapped_range().expect("map rgba readback");
+        let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+        for row in 0..h as usize {
+            let start = row * bpr as usize;
+            pixels.extend_from_slice(&view_data[start..start + (w * 4) as usize]);
+        }
+        pixels
+    }
+}
