@@ -139,3 +139,191 @@ impl Default for SceneParams {
     }
 }
 
+pub struct PatRenderer {
+    pub grin: GrinPipeline,
+    pub ribbon: RibbonPipeline,
+    pub wos: WosPipeline,
+    pub composite: CompositePipeline,
+    pub profiler: GpuProfiler,
+    hdr32_tex: wgpu::Texture,
+    hdr32_view: wgpu::TextureView,
+    hdr16_tex: wgpu::Texture,
+    hdr16_view: wgpu::TextureView,
+    size: (u32, u32),
+}
+
+impl PatRenderer {
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target_format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        max_particles: u32,
+    ) -> Self {
+        let w = width.max(1);
+        let h = height.max(1);
+        let (hdr32_tex, hdr32_view) = Self::create_hdr32(device, w, h);
+        let (hdr16_tex, hdr16_view) = Self::create_hdr16(device, w, h);
+        Self {
+            grin: GrinPipeline::new(device),
+            ribbon: RibbonPipeline::new(device, max_particles, w, h),
+            wos: WosPipeline::new(device, w, h),
+            composite: CompositePipeline::new(device, target_format),
+            profiler: GpuProfiler::new(device, queue),
+            hdr32_tex,
+            hdr32_view,
+            hdr16_tex,
+            hdr16_view,
+            size: (w, h),
+        }
+    }
+
+    fn create_hdr32(device: &wgpu::Device, w: u32, h: u32) -> (wgpu::Texture, wgpu::TextureView) {
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("pat_hdr32_tex"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba32Float,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        (tex, view)
+    }
+
+    fn create_hdr16(device: &wgpu::Device, w: u32, h: u32) -> (wgpu::Texture, wgpu::TextureView) {
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("pat_hdr16_tex"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        (tex, view)
+    }
+
+    pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        let w = width.max(1);
+        let h = height.max(1);
+        if self.size != (w, h) {
+            let (t32, v32) = Self::create_hdr32(device, w, h);
+            let (t16, v16) = Self::create_hdr16(device, w, h);
+            self.hdr32_tex = t32;
+            self.hdr32_view = v32;
+            self.hdr16_tex = t16;
+            self.hdr16_view = v16;
+            self.size = (w, h);
+            self.wos.reset_accumulation();
+        }
+    }
+
+    pub fn render_frame(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        asset: &PatGpuAsset,
+        target_view: &wgpu::TextureView,
+        camera: &CameraState,
+        params: &SceneParams,
+        ribbon_substeps: u32,
+        blocking_telemetry: bool,
+    ) {
+        let (w, h) = self.size;
+        self.profiler.reset_counter(queue);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("pat_frame_encoder"),
+        });
+
+        let (hdr_view, accum_frames): (&wgpu::TextureView, u32) = match params.mode {
+            RenderMode::GrinLensing => {
+                self.grin.encode(
+                    device,
+                    queue,
+                    &mut encoder,
+                    asset,
+                    &self.profiler,
+                    &self.hdr32_view,
+                    camera,
+                    params,
+                    w,
+                    h,
+                );
+                (&self.hdr32_view, 0)
+            }
+            RenderMode::RibbonFlow => {
+                self.ribbon.encode(
+                    device,
+                    queue,
+                    &mut encoder,
+                    asset,
+                    &self.profiler,
+                    &self.hdr16_view,
+                    camera,
+                    params,
+                    w,
+                    h,
+                    ribbon_substeps,
+                );
+                (&self.hdr16_view, 0)
+            }
+            RenderMode::WosPde => {
+                let count = self.wos.accum_count.saturating_add(1);
+                let view = self.wos.encode(
+                    device,
+                    queue,
+                    &mut encoder,
+                    asset,
+                    &self.profiler,
+                    camera,
+                    params,
+                    w,
+                    h,
+                );
+                (view, count)
+            }
+        };
+
+        let comp_params = CompositeParamsUniform {
+            width: w,
+            height: h,
+            mode_id: params.mode as u32,
+            gpu_us_int: self.profiler.last_gpu_us.round() as u32,
+            query_count: self.profiler.last_query_count.min(u32::MAX as u64) as u32,
+            mqueries_x100: (self.profiler.last_mqueries_per_sec * 100.0).round() as u32,
+            accum_frames,
+            flags: if params.show_hud { 1 } else { 0 },
+        };
+        self.composite
+            .encode(device, queue, &mut encoder, hdr_view, target_view, comp_params);
+
+        let maybe_slot = self.profiler.encode_resolve_and_copy(&mut encoder);
+        queue.submit(Some(encoder.finish()));
+
+        if blocking_telemetry {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(slot) = maybe_slot {
+                self.profiler.readback_blocking(device, slot);
+            }
+            #[cfg(target_arch = "wasm32")]
+            self.profiler.poll_nonblocking(device, maybe_slot);
+        } else {
+            self.profiler.poll_nonblocking(device, maybe_slot);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
