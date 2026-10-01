@@ -307,3 +307,158 @@ impl RibbonPipeline {
         self.frame_index = 0;
     }
 
+    pub fn encode(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        asset: &PatGpuAsset,
+        profiler: &GpuProfiler,
+        out_hdr_view: &wgpu::TextureView,
+        camera: &CameraState,
+        params: &SceneParams,
+        width: u32,
+        height: u32,
+        advection_substeps: u32,
+    ) {
+        if self.depth_size != (width, height) {
+            let (tex, view) = Self::create_depth(device, width, height);
+            self.depth_tex = tex;
+            self.depth_view = view;
+            self.depth_size = (width, height);
+        }
+
+        let num_particles = params.ribbon_particles.clamp(64, self.capacity);
+        let aspect = (width as f32) / (height.max(1) as f32);
+        let vp = camera.view_proj(aspect);
+        let cam_pos = camera.eye_pos();
+
+        let steps = advection_substeps.clamp(1, MAX_SUBSTEPS as u32);
+        let mut last_u_buf = &self.substep_uniform_bufs[0];
+        for sub in 0..steps {
+            let u_buf = &self.substep_uniform_bufs[sub as usize];
+            last_u_buf = u_buf;
+            let advect_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ribbon_advect_bg"),
+                layout: &self.advect_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: u_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: asset.tori_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: asset.bvh_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: asset.points_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: self.states_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: self.trails_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: profiler.counter_buffer().as_entire_binding(),
+                    },
+                ],
+            });
+            let uniform = RibbonParamsUniform {
+                view_proj: vp.to_cols_array_2d(),
+                cam_pos: [cam_pos.x, cam_pos.y, cam_pos.z, 1.0],
+                guide_vec: [0.0, 1.0, 0.25, params.ribbon_curl_gamma],
+                num_particles,
+                num_tori: asset.header.num_tori,
+                num_nodes: asset.header.num_nodes,
+                k_neighbors: params.k_neighbors,
+                lambda_scale: asset.header.lambda_scale,
+                dt: params.ribbon_dt,
+                time: params.time + (sub as f32) * params.ribbon_dt,
+                ribbon_width: params.ribbon_width,
+                noise_freq: params.ribbon_noise_freq,
+                max_age: params.ribbon_max_age,
+                frame_index: self.frame_index,
+                pad0: 0,
+            };
+            queue.write_buffer(u_buf, 0, bytemuck::bytes_of(&uniform));
+
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("ribbon_advect_pass"),
+                timestamp_writes: if sub == 0 {
+                    profiler.compute_timestamp_writes()
+                } else {
+                    None
+                },
+            });
+            cpass.set_pipeline(&self.advect_pipeline);
+            cpass.set_bind_group(0, &advect_bg, &[]);
+            cpass.dispatch_workgroups((num_particles + 63) / 64, 1, 1);
+            self.frame_index = self.frame_index.wrapping_add(1);
+        }
+
+        let r_u_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ribbon_render_u_bg"),
+            layout: &self.render_uniform_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: last_u_buf.as_entire_binding(),
+            }],
+        });
+        let r_s_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ribbon_render_s_bg"),
+            layout: &self.render_storage_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.states_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.trails_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("ribbon_render_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: out_hdr_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.004,
+                        g: 0.005,
+                        b: 0.009,
+                        a: 1.0,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        rpass.set_pipeline(&self.render_pipeline);
+        rpass.set_bind_group(0, &r_u_bg, &[]);
+        rpass.set_bind_group(1, &r_s_bg, &[]);
+        rpass.draw(0..16, 0..num_particles);
+    }
+}
