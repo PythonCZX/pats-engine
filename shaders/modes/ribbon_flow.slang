@@ -134,3 +134,99 @@ void advect_ribbons(uint3 tid : SV_DispatchThreadID) {
 [[vk::binding(0, 1)]] StructuredBuffer<ParticleState> g_render_states;
 [[vk::binding(1, 1)]] StructuredBuffer<ParticleTrail> g_render_trails;
 
+struct RibbonVSOut {
+    float4 pos : SV_Position;
+    float3 world_pos : TEXCOORD0;
+    float3 tangent : TEXCOORD1;
+    float2 uv : TEXCOORD2;
+    float speed : TEXCOORD3;
+    float curvature : TEXCOORD4;
+    float life_alpha : TEXCOORD5;
+};
+
+[shader("vertex")]
+RibbonVSOut vs_ribbon(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
+    RibbonVSOut o;
+    uint seg = vid >> 1u;          // 0..7
+    float side = ((vid & 1u) == 0u) ? -1.0 : 1.0;
+
+    ParticleState st = g_render_states[iid];
+    ParticleTrail tr = g_render_trails[iid];
+
+    float3 p = tr.pts[seg].xyz;
+    float3 p_prev = tr.pts[max(int(seg) - 1, 0)].xyz;
+    float3 p_next = tr.pts[min(int(seg) + 1, 7)].xyz;
+    float3 tangent = p_prev - p_next;
+    float t_len = length(tangent);
+    tangent = (t_len > 1e-6) ? (tangent / t_len) : float3(1.0, 0.0, 0.0);
+
+    float3 view_dir = normalize(g_rparams.cam_pos.xyz - p);
+    float3 side_vec = cross(tangent, view_dir);
+    float sv_len = length(side_vec);
+    side_vec = (sv_len > 1e-6) ? (side_vec / sv_len) : float3(0.0, 1.0, 0.0);
+
+    float along = float(seg) / 7.0;
+    float taper = sin(clamp(along, 0.02, 0.98) * 3.14159265);
+    float age_fade = clamp(st.pos_age.w / 0.15, 0.0, 1.0) * clamp((g_rparams.max_age - st.pos_age.w) / 0.25, 0.0, 1.0);
+    float seg_len = length(tr.pts[0].xyz - tr.pts[7].xyz);
+    float valid_len = (seg_len < 0.22) ? 1.0 : 0.0;
+    float half_w = g_rparams.ribbon_width * taper * (0.35 + 0.65 * age_fade) * valid_len;
+
+    float3 world_pos = p + side_vec * (side * half_w);
+    o.pos = mul(g_rparams.view_proj, float4(world_pos, 1.0));
+    o.world_pos = world_pos;
+    o.tangent = tangent;
+    o.uv = float2(along, 0.5 + 0.5 * side);
+    o.speed = st.vel_speed.w;
+    o.curvature = tr.pts[seg].w;
+    o.life_alpha = taper * age_fade;
+    return o;
+}
+
+[shader("fragment")]
+float4 fs_ribbon(RibbonVSOut inp) : SV_Target0 {
+    float3 V = normalize(g_rparams.cam_pos.xyz - inp.world_pos);
+    float3 T = normalize(inp.tangent);
+    float3 L1 = normalize(float3(0.6, 0.8, 0.5));
+    float3 L2 = normalize(float3(-0.7, 0.3, -0.6));
+
+    // Kajiya-Kay anisotropic silk speculars
+    float3 H1 = normalize(L1 + V);
+    float t_dot_h1 = dot(T, H1);
+    float sin_th1 = sqrt(max(1.0 - t_dot_h1 * t_dot_h1, 0.0));
+    float spec1 = pow(sin_th1, 48.0) * 0.95;
+
+    float3 H2 = normalize(L2 + V);
+    float t_dot_h2 = dot(T, H2);
+    float sin_th2 = sqrt(max(1.0 - t_dot_h2 * t_dot_h2, 0.0));
+    float spec2 = pow(sin_th2, 24.0) * 0.45;
+
+    float t_dot_l = dot(T, L1);
+    float diff = sqrt(max(1.0 - t_dot_l * t_dot_l, 0.0));
+
+    // Curvature-mapped silk palette: electric cyan (#00E5FF) on smooth surfaces -> warm amber/gold (#FFB300) on ridges
+    // Curvature ramp
+    float curv_t = clamp(
+        smoothstep(0.910, 0.9990, abs(inp.curvature)) * 0.78 + smoothstep(0.25, 0.96, inp.curvature) * 0.28,
+        0.0,
+        1.0
+    );
+    float speed_t = clamp(inp.speed * 0.45, 0.0, 1.0);
+    float3 cyan = float3(0.0, 0.85, 1.0);
+    float3 amber = float3(1.0, 0.56, 0.02);
+    float3 base_col = lerp(cyan, amber, curv_t);
+
+    float edge = 1.0 - abs(inp.uv.y * 2.0 - 1.0);
+    float core = smoothstep(0.0, 0.42, edge);
+
+    float3 col = base_col * (0.10 + 0.50 * diff)
+        + lerp(base_col, float3(1.0, 0.96, 0.88), 0.45) * (spec1 * 0.36)
+        + base_col * (spec2 * 0.28)
+        + base_col * (0.14 * (0.4 + 0.6 * speed_t) * core);
+
+    float alpha = clamp(inp.life_alpha * core, 0.0, 1.0);
+    if (alpha < 0.02) {
+        discard;
+    }
+    return float4(col * alpha, alpha);
+}
