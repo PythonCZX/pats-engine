@@ -34,7 +34,7 @@ struct Cli {
     #[arg(long, default_value_t = 640)]
     height: u32,
 
-    #[arg(long, default_value_t = 0.55, allow_hyphen_values = true)]
+    #[arg(long, default_value_t = 0.55)]
     yaw: f32,
 
     #[arg(long, default_value_t = 0.32, allow_hyphen_values = true)]
@@ -337,3 +337,92 @@ impl ApplicationHandler for App {
                 st.camera.distance = (st.camera.distance * (1.0 - dy * 0.002)).clamp(0.8, 8.0);
                 st.renderer.wos.reset_accumulation();
             }
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                match event.physical_key {
+                    PhysicalKey::Code(KeyCode::Digit1) => {
+                        st.params.mode = RenderMode::GrinLensing;
+                        st.renderer.wos.reset_accumulation();
+                    }
+                    PhysicalKey::Code(KeyCode::Digit2) => {
+                        st.params.mode = RenderMode::RibbonFlow;
+                        st.renderer.ribbon.reset();
+                    }
+                    PhysicalKey::Code(KeyCode::Digit3) => {
+                        st.params.mode = RenderMode::WosPde;
+                        st.renderer.wos.reset_accumulation();
+                    }
+                    PhysicalKey::Code(KeyCode::KeyD) => {
+                        st.params.dispersion_enabled = !st.params.dispersion_enabled;
+                    }
+                    PhysicalKey::Code(KeyCode::KeyH) => {
+                        st.params.show_hud = !st.params.show_hud;
+                    }
+                    PhysicalKey::Code(KeyCode::BracketLeft) => {
+                        st.params.wos_slice_offset = (st.params.wos_slice_offset - 0.08).clamp(-1.0, 1.0);
+                        st.renderer.wos.reset_accumulation();
+                    }
+                    PhysicalKey::Code(KeyCode::BracketRight) => {
+                        st.params.wos_slice_offset = (st.params.wos_slice_offset + 0.08).clamp(-1.0, 1.0);
+                        st.renderer.wos.reset_accumulation();
+                    }
+                    PhysicalKey::Code(KeyCode::KeyX) => {
+                        st.params.wos_slice_axis = (st.params.wos_slice_axis + 1) % 3;
+                        st.renderer.wos.reset_accumulation();
+                    }
+                    _ => {}
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                let now = Instant::now();
+                let dt = (now - st.last_time).as_secs_f32().clamp(0.0, 0.1);
+                st.last_time = now;
+                st.params.time += dt;
+
+                let frame = match st.surface.get_current_texture() {
+                    wgpu::CurrentSurfaceTexture::Success(f)
+                    | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+                    _ => return,
+                };
+                let view = frame
+                    .texture
+                    .create_view(&wgpu::TextureViewDescriptor::default());
+
+                st.renderer.render_frame(
+                    &st.device,
+                    &st.queue,
+                    &st.asset,
+                    &view,
+                    &st.camera,
+                    &st.params,
+                    1,
+                    false,
+                );
+                st.queue.present(frame);
+
+                st.window.set_title(&format!(
+                    "PAT-SDF | {} | {:.1} us | {} queries | {:.2} Mq/s",
+                    st.params.mode.label(),
+                    st.renderer.profiler.last_gpu_us,
+                    st.renderer.profiler.last_query_count,
+                    st.renderer.profiler.last_mqueries_per_sec
+                ));
+                st.window.request_redraw();
+            }
+            _ => {}
+        }
+    }
+}
+
+fn main() -> Result<()> {
+    env_logger::init();
+    let cli = Cli::parse();
+
+    if let Some(out_path) = &cli.headless_out {
+        return run_headless(&cli, out_path);
+    }
+
+    let event_loop = EventLoop::new()?;
+    let mut app = App { cli, state: None };
+    event_loop.run_app(&mut app)?;
+    Ok(())
+}
