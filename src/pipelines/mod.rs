@@ -124,7 +124,7 @@ impl Default for SceneParams {
             grin_beta: 5.5,
             grin_tau: 0.16,
             grin_step_size: 0.035,
-            grin_max_steps: 32,
+            grin_max_steps: 24,
             ribbon_particles: 32_768,
             ribbon_width: 0.009,
             ribbon_dt: 0.016,
