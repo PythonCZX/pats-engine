@@ -223,3 +223,120 @@ impl GrinPipeline {
         let aspect = (width as f32) / (height.max(1) as f32);
         let (pos, fwd, right, up) = camera.basis_vectors(aspect);
 
+        let channels: &[(u32, f32)] = if params.dispersion_enabled {
+            &[(0, 1.0), (1, 0.84), (2, 1.18)]
+        } else {
+            &[(0, 1.0)]
+        };
+
+        let wg_x = (width + 7) / 8;
+        let wg_y = (height + 7) / 8;
+
+        for &(ch_id, ch_scale) in channels {
+            let u_buf = &self.channel_uniforms[ch_id as usize];
+            let uniform = GrinParamsUniform {
+                cam_pos: [pos.x, pos.y, pos.z, 1.0],
+                cam_fwd: [fwd.x, fwd.y, fwd.z, 0.0],
+                cam_right: [right.x, right.y, right.z, 0.0],
+                cam_up: [up.x, up.y, up.z, 0.0],
+                bbox_min_tau: [
+                    asset.header.bbox_min[0],
+                    asset.header.bbox_min[1],
+                    asset.header.bbox_min[2],
+                    params.grin_tau,
+                ],
+                bbox_max_pad: [
+                    asset.header.bbox_max[0],
+                    asset.header.bbox_max[1],
+                    asset.header.bbox_max[2],
+                    0.0,
+                ],
+                width,
+                height,
+                num_nodes: asset.header.num_nodes,
+                k_neighbors: params.k_neighbors,
+                lambda_scale: asset.header.lambda_scale,
+                alpha: params.grin_alpha,
+                beta: params.grin_beta,
+                dispersion: if params.dispersion_enabled { 1.0 } else { 0.0 },
+                step_size: params.grin_step_size,
+                max_steps: params.grin_max_steps,
+                channel_scale: ch_scale,
+                channel_id: ch_id,
+            };
+            queue.write_buffer(u_buf, 0, bytemuck::bytes_of(&uniform));
+
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("grin_bg"),
+                layout: &self.bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: asset.tori_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: asset.bvh_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: asset.points_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(out_hdr_view) },
+                    wgpu::BindGroupEntry { binding: 5, resource: profiler.counter_buffer().as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 6, resource: self.states_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 7, resource: self.rgb_accum_buf.as_entire_binding() },
+                ],
+            });
+
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("grin_init_pass"),
+                    timestamp_writes: if ch_id == 0 {
+                        profiler.compute_timestamp_begin()
+                    } else {
+                        None
+                    },
+                });
+                cpass.set_pipeline(&self.init_pipeline);
+                cpass.set_bind_group(0, &bg, &[]);
+                cpass.dispatch_workgroups(wg_x, wg_y, 1);
+            }
+
+            let steps = params.grin_max_steps.clamp(8, 48);
+            for _ in 0..steps {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("grin_step_pass"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(&self.step_pipeline);
+                cpass.set_bind_group(0, &bg, &[]);
+                cpass.dispatch_workgroups(wg_x, wg_y, 1);
+            }
+
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("grin_store_pass"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(&self.store_pipeline);
+                cpass.set_bind_group(0, &bg, &[]);
+                cpass.dispatch_workgroups(wg_x, wg_y, 1);
+            }
+        }
+
+        let shade_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("grin_shade_bg"),
+            layout: &self.bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.channel_uniforms[0].as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: asset.tori_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: asset.bvh_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: asset.points_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(out_hdr_view) },
+                wgpu::BindGroupEntry { binding: 5, resource: profiler.counter_buffer().as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: self.states_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: self.rgb_accum_buf.as_entire_binding() },
+            ],
+        });
+        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("grin_shade_pass"),
+            timestamp_writes: profiler.compute_timestamp_end(),
+        });
+        cpass.set_pipeline(&self.shade_pipeline);
+        cpass.set_bind_group(0, &shade_bg, &[]);
+        cpass.dispatch_workgroups(wg_x, wg_y, 1);
+    }
+}

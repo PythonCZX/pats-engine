@@ -251,3 +251,137 @@ impl WosPipeline {
         self.accum_count = 0;
     }
 
+    pub fn encode<'a>(
+        &'a mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        asset: &PatGpuAsset,
+        profiler: &GpuProfiler,
+        camera: &CameraState,
+        params: &SceneParams,
+        width: u32,
+        height: u32,
+    ) -> &'a wgpu::TextureView {
+        if self.tex_size != (width, height) {
+            let (t0, v0) = Self::create_accum_tex(device, width, height, 0);
+            let (t1, v1) = Self::create_accum_tex(device, width, height, 1);
+            let (sb, rb) = Self::create_state_buffers(device, width, height);
+            self.accum_tex = [t0, t1];
+            self.accum_view = [v0, v1];
+            self.states_buf = sb;
+            self.rng_buf = rb;
+            self.tex_size = (width, height);
+            self.accum_count = 0;
+        }
+
+        self.accum_count = self.accum_count.saturating_add(1);
+        self.frame_index = self.frame_index.wrapping_add(1);
+
+        let prev_idx = self.ping;
+        let curr_idx = 1 - self.ping;
+        self.ping = curr_idx;
+
+        let aspect = (width as f32) / (height.max(1) as f32);
+        let (pos, fwd, right, up) = camera.basis_vectors(aspect);
+        let (slice_origin, slice_normal) = match params.wos_slice_axis % 3 {
+            0 => ([0.0, 0.0, params.wos_slice_offset, 0.0], [0.0, 0.0, 1.0, params.wos_eps]),
+            1 => ([0.0, params.wos_slice_offset, 0.0, 1.0], [0.0, 1.0, 0.0, params.wos_eps]),
+            _ => ([params.wos_slice_offset, 0.0, 0.0, 2.0], [1.0, 0.0, 0.0, params.wos_eps]),
+        };
+
+        let walks = params.wos_walks_per_pixel.clamp(1, 16);
+        let uniform = WosParamsUniform {
+            cam_pos: [pos.x, pos.y, pos.z, 1.0],
+            cam_fwd: [fwd.x, fwd.y, fwd.z, 0.0],
+            cam_right: [right.x, right.y, right.z, 0.0],
+            cam_up: [up.x, up.y, up.z, 0.0],
+            slice_origin,
+            slice_normal,
+            width,
+            height,
+            num_nodes: asset.header.num_nodes,
+            k_neighbors: params.k_neighbors,
+            lambda_scale: asset.header.lambda_scale,
+            walks_per_pixel: walks,
+            max_walk_steps: 12,
+            frame_index: self.frame_index,
+            accum_count: self.accum_count,
+            time: params.time,
+            step_index: 0,
+            pad1: 0,
+        };
+        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniform));
+
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("wos_bg"),
+            layout: &self.bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.uniform_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: asset.tori_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: asset.bvh_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: asset.points_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&self.accum_view[prev_idx]) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.accum_view[curr_idx]) },
+                wgpu::BindGroupEntry { binding: 6, resource: profiler.counter_buffer().as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: self.states_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 8, resource: self.rng_buf.as_entire_binding() },
+            ],
+        });
+
+        let wg_x = (width + 7) / 8;
+        let wg_y = (height + 7) / 8;
+
+        {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("wos_init_pass"),
+                timestamp_writes: profiler.compute_timestamp_begin(),
+            });
+            cpass.set_pipeline(&self.init_pipeline);
+            cpass.set_bind_group(0, &bg, &[]);
+            cpass.dispatch_workgroups(wg_x, wg_y, 1);
+        }
+
+        for _ in 0..walks {
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("wos_walk_reset_pass"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(&self.reset_pipeline);
+                cpass.set_bind_group(0, &bg, &[]);
+                cpass.dispatch_workgroups(wg_x, wg_y, 1);
+            }
+            for _ in 0..10 {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("wos_step_pass"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(&self.step_pipeline);
+                cpass.set_bind_group(0, &bg, &[]);
+                cpass.dispatch_workgroups(wg_x, wg_y, 1);
+            }
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("wos_walk_commit_pass"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(&self.commit_pipeline);
+                cpass.set_bind_group(0, &bg, &[]);
+                cpass.dispatch_workgroups(wg_x, wg_y, 1);
+            }
+        }
+
+        {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("wos_shade_pass"),
+                timestamp_writes: profiler.compute_timestamp_end(),
+            });
+            cpass.set_pipeline(&self.shade_pipeline);
+            cpass.set_bind_group(0, &bg, &[]);
+            cpass.dispatch_workgroups(wg_x, wg_y, 1);
+        }
+
+        &self.accum_view[curr_idx]
+    }
+}
