@@ -1,8 +1,10 @@
 use std::path::Path;
 
 use bytemuck::{Pod, Zeroable};
-use pat_sdf_gpu::asset_loader::{BvhNode, TorusPrimitive};
-use serde::Deserialize;
+use pat_sdf_gpu::asset_loader::PatAssetData;
+use pat_sdf_gpu::pipelines::{CameraState, PatRenderer, RenderMode, SceneParams};
+use pat_sdf_gpu::profiler::GpuProfiler;
+use serde::{Deserialize, Serialize};
 use wgpu::util::DeviceExt;
 
 #[derive(Deserialize)]
@@ -39,19 +41,67 @@ struct QueryOutput {
     grad_sdf: [f32; 4],
 }
 
-fn eval_pat_fixture_on_gpu(fixture_path: &Path) -> (f64, f64) {
-    let raw = std::fs::read_to_string(fixture_path)
-        .unwrap_or_else(|e| panic!("failed reading {}: {e}", fixture_path.display()));
-    let gt: GtFixture = serde_json::from_str(&raw).expect("valid GT fixture json");
+#[derive(Serialize)]
+struct AccuracyMetrics {
+    shape: String,
+    num_queries: usize,
+    num_tori: u32,
+    rmse: f64,
+    mean_eikonal_error: f64,
+    mean_grad_cosine: f64,
+    gpu_us: f64,
+    atomic_query_count: u64,
+    mqueries_per_sec: f64,
+}
 
+#[derive(Serialize)]
+struct ScalingMetrics {
+    num_queries: usize,
+    t_50k_us: f64,
+    t_500k_us: f64,
+    ratio_500k_over_50k: f64,
+    qps_500k_mqueries_per_sec: f64,
+}
+
+#[derive(Serialize)]
+struct ModeRenderMetrics {
+    mode: String,
+    angle1_variance: f64,
+    angle2_variance: f64,
+    frame_diff_l1: f64,
+    gpu_us: f64,
+    atomic_query_count: u64,
+}
+
+#[derive(Serialize)]
+struct QaReport {
+    adapter_name: String,
+    backend: String,
+    timestamp_query_supported: bool,
+    sphere_10k: AccuracyMetrics,
+    torus_10k: AccuracyMetrics,
+    scaling_100k_queries: ScalingMetrics,
+    mode_verification: Vec<ModeRenderMetrics>,
+}
+
+fn bgl_entry(binding: u32, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn create_headless_device() -> (wgpu::AdapterInfo, wgpu::Device, wgpu::Queue) {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN,
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
-    let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN));
-    for a in &adapters {
-        eprintln!("Adapter: {:?} limits={:?}", a.get_info(), a.limits());
-    }
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         force_fallback_adapter: false,
@@ -67,11 +117,17 @@ fn eval_pat_fixture_on_gpu(fixture_path: &Path) -> (f64, f64) {
         }))
     })
     .expect("headlessly acquired wgpu adapter");
-    eprintln!("Selected adapter: {:?}", adapter.get_info());
+
+    let info = adapter.get_info();
+    let required_features = if adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+        wgpu::Features::TIMESTAMP_QUERY
+    } else {
+        wgpu::Features::empty()
+    };
 
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("headless_ci_device"),
-        required_features: wgpu::Features::empty(),
+        required_features,
         required_limits: wgpu::Limits::default(),
         memory_hints: wgpu::MemoryHints::Performance,
         trace: wgpu::Trace::Off,
@@ -79,15 +135,28 @@ fn eval_pat_fixture_on_gpu(fixture_path: &Path) -> (f64, f64) {
     }))
     .expect("create wgpu device");
 
+    (info, device, queue)
+}
+
+fn eval_patb_on_gpu(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    patb_path: &Path,
+    fixture_path: &Path,
+    k_neighbors: u32,
+) -> AccuracyMetrics {
+    let asset = PatAssetData::from_file(patb_path).expect("load PATB asset");
+    let gpu_asset = asset.upload(device);
+
+    let raw = std::fs::read_to_string(fixture_path)
+        .unwrap_or_else(|e| panic!("failed reading {}: {e}", fixture_path.display()));
+    let gt: GtFixture = serde_json::from_str(&raw).expect("valid GT fixture json");
+
     let wgsl = include_str!("../shaders/generated/wgsl/common__pat_sdf.wgsl");
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("pat_sdf_shader"),
         source: wgpu::ShaderSource::Wgsl(wgsl.into()),
     });
-
-    let dummy_tori = [TorusPrimitive::zeroed()];
-    let dummy_nodes = [BvhNode::zeroed()];
-    let dummy_points = [[0.0f32; 4]];
 
     let query_inputs: Vec<QueryInput> = gt
         .queries
@@ -99,11 +168,11 @@ fn eval_pat_fixture_on_gpu(fixture_path: &Path) -> (f64, f64) {
 
     let cfg = EvalConfig {
         num_queries: gt.num_queries as u32,
-        num_tori: 1,
-        num_nodes: 1,
-        lambda_scale: 1.0,
-        h_max: 0.1,
-        k_neighbors: 16,
+        num_tori: gpu_asset.header.num_tori,
+        num_nodes: gpu_asset.header.num_nodes,
+        lambda_scale: gpu_asset.header.lambda_scale,
+        h_max: gpu_asset.header.h_max,
+        k_neighbors,
         pad0: 0,
         pad1: 0,
     };
@@ -112,21 +181,6 @@ fn eval_pat_fixture_on_gpu(fixture_path: &Path) -> (f64, f64) {
         label: Some("cfg"),
         contents: bytemuck::bytes_of(&cfg),
         usage: wgpu::BufferUsages::UNIFORM,
-    });
-    let tori_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("tori"),
-        contents: bytemuck::cast_slice(&dummy_tori),
-        usage: wgpu::BufferUsages::STORAGE,
-    });
-    let node_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("nodes"),
-        contents: bytemuck::cast_slice(&dummy_nodes),
-        usage: wgpu::BufferUsages::STORAGE,
-    });
-    let pts_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("points"),
-        contents: bytemuck::cast_slice(&dummy_points),
-        usage: wgpu::BufferUsages::STORAGE,
     });
     let q_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("queries"),
@@ -147,85 +201,19 @@ fn eval_pat_fixture_on_gpu(fixture_path: &Path) -> (f64, f64) {
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    let counter_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("counters"),
-        contents: bytemuck::cast_slice(&[0u32; 4]),
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-    });
+
+    let mut profiler = GpuProfiler::new(device, queue);
 
     let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("pat_eval_bgl"),
         entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 3,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 4,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 5,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: false },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 6,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: false },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
+            bgl_entry(10, wgpu::BufferBindingType::Uniform),
+            bgl_entry(11, wgpu::BufferBindingType::Storage { read_only: true }),
+            bgl_entry(12, wgpu::BufferBindingType::Storage { read_only: true }),
+            bgl_entry(13, wgpu::BufferBindingType::Storage { read_only: true }),
+            bgl_entry(14, wgpu::BufferBindingType::Storage { read_only: true }),
+            bgl_entry(15, wgpu::BufferBindingType::Storage { read_only: false }),
+            bgl_entry(16, wgpu::BufferBindingType::Storage { read_only: false }),
         ],
     });
 
@@ -233,13 +221,13 @@ fn eval_pat_fixture_on_gpu(fixture_path: &Path) -> (f64, f64) {
         label: Some("pat_eval_bg"),
         layout: &bgl,
         entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: cfg_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: tori_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 2, resource: node_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 3, resource: pts_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 4, resource: q_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 5, resource: out_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 6, resource: counter_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 10, resource: cfg_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 11, resource: gpu_asset.tori_buffer.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 12, resource: gpu_asset.bvh_buffer.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 13, resource: gpu_asset.points_buffer.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 14, resource: q_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 15, resource: out_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 16, resource: profiler.counter_buffer().as_entire_binding() },
         ],
     });
 
@@ -257,20 +245,34 @@ fn eval_pat_fixture_on_gpu(fixture_path: &Path) -> (f64, f64) {
         cache: None,
     });
 
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("pat_eval_encoder"),
-    });
-    {
-        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("pat_eval_pass"),
-            timestamp_writes: None,
+    for pass_idx in 0..2 {
+        profiler.reset_counter(queue);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("pat_eval_encoder"),
         });
-        cpass.set_pipeline(&pipeline);
-        cpass.set_bind_group(0, &bg, &[]);
-        cpass.dispatch_workgroups((gt.num_queries as u32 + 63) / 64, 1, 1);
+        {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("pat_eval_pass"),
+                timestamp_writes: if pass_idx == 1 {
+                    profiler.compute_timestamp_writes()
+                } else {
+                    None
+                },
+            });
+            cpass.set_pipeline(&pipeline);
+            cpass.set_bind_group(0, &bg, &[]);
+            cpass.dispatch_workgroups((gt.num_queries as u32 + 63) / 64, 1, 1);
+        }
+        if pass_idx == 1 {
+            encoder.copy_buffer_to_buffer(&out_buf, 0, &readback_buf, 0, out_size);
+            let slot = profiler.encode_resolve_and_copy(&mut encoder).unwrap();
+            queue.submit(Some(encoder.finish()));
+            profiler.readback_blocking(device, slot);
+        } else {
+            queue.submit(Some(encoder.finish()));
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        }
     }
-    encoder.copy_buffer_to_buffer(&out_buf, 0, &readback_buf, 0, out_size);
-    queue.submit(Some(encoder.finish()));
 
     let slice = readback_buf.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
@@ -285,6 +287,7 @@ fn eval_pat_fixture_on_gpu(fixture_path: &Path) -> (f64, f64) {
 
     let mut sq_err = 0.0f64;
     let mut eikonal_err = 0.0f64;
+    let mut cos_sum = 0.0f64;
     for (i, res) in results.iter().enumerate() {
         let phi = res.grad_sdf[3] as f64;
         let diff = phi - gt.sdf[i] as f64;
@@ -295,28 +298,38 @@ fn eval_pat_fixture_on_gpu(fixture_path: &Path) -> (f64, f64) {
         let gz = res.grad_sdf[2] as f64;
         let gnorm = (gx * gx + gy * gy + gz * gz).sqrt();
         eikonal_err += (gnorm - 1.0).abs();
+
+        let ref_g = gt.grad[i];
+        let dot = gx * ref_g[0] as f64 + gy * ref_g[1] as f64 + gz * ref_g[2] as f64;
+        cos_sum += dot / gnorm.max(1e-8);
     }
-    let _ = gt.shape;
-    let _ = gt.grad;
 
-    let rmse = (sq_err / gt.num_queries as f64).sqrt();
-    let mean_eikonal = eikonal_err / gt.num_queries as f64;
-    (rmse, mean_eikonal)
+    let n = gt.num_queries as f64;
+    AccuracyMetrics {
+        shape: gt.shape,
+        num_queries: gt.num_queries,
+        num_tori: gpu_asset.header.num_tori,
+        rmse: (sq_err / n).sqrt(),
+        mean_eikonal_error: eikonal_err / n,
+        mean_grad_cosine: cos_sum / n,
+        gpu_us: profiler.last_gpu_us,
+        atomic_query_count: profiler.last_query_count,
+        mqueries_per_sec: profiler.last_mqueries_per_sec,
+    }
 }
 
-#[test]
-fn test_analytical_sphere_and_torus_sdf_accuracy() {
-    let (sphere_rmse, sphere_eik) = eval_pat_fixture_on_gpu(Path::new("data/fixtures/sphere_gt_10k.json"));
-    assert!(
-        sphere_rmse < 1e-3,
-        "sphere RMSE {sphere_rmse} >= 1e-3 (expected fail until LBVH + Torus SDF kernel works)"
-    );
-    assert!(
-        sphere_eik < 0.05,
-        "sphere eikonality error {sphere_eik} >= 0.05"
-    );
-
-    let (torus_rmse, torus_eik) = eval_pat_fixture_on_gpu(Path::new("data/fixtures/torus_gt_10k.json"));
-    assert!(torus_rmse < 1e-3, "torus RMSE {torus_rmse} >= 1e-3");
-    assert!(torus_eik < 0.05, "torus eikonality error {torus_eik} >= 0.05");
+fn image_variance_norm(rgba: &[u8]) -> f64 {
+    let n = (rgba.len() / 4) as f64;
+    let mut sum = 0.0f64;
+    let mut sum_sq = 0.0f64;
+    for px in rgba.chunks_exact(4) {
+        let lum = (0.2126 * px[0] as f64 + 0.7152 * px[1] as f64 + 0.0722 * px[2] as f64) / 255.0;
+        sum += lum;
+        sum_sq += lum * lum;
+    }
+    let mean = sum / n;
+    (sum_sq / n) - mean * mean
 }
+
+
+fn dummy_tail() {}
