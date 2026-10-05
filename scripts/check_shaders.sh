@@ -29,16 +29,16 @@ for src in "${SLANG_FILES[@]}"; do
     spv_out="${OUT_DIR}/spirv/${flat}.spv"
 
     echo "  [slangc -> wgsl]  ${rel}"
-    slangc "${src}" -I "${SHADER_DIR}/common" -I "${SHADER_DIR}" -target wgsl -o "${wgsl_out}"
+    slangc "${src}" -I "${SHADER_DIR}/common" -I "${SHADER_DIR}" -warnings-as-errors all -target wgsl -o "${wgsl_out}"
 
     echo "  [naga validate]   ${wgsl_out#${ROOT_DIR}/}"
     naga "${wgsl_out}"
 
     echo "  [slangc -> spirv] ${rel}"
-    slangc "${src}" -I "${SHADER_DIR}/common" -I "${SHADER_DIR}" -target spirv -o "${spv_out}"
+    slangc "${src}" -I "${SHADER_DIR}/common" -I "${SHADER_DIR}" -warnings-as-errors all -target spirv -o "${spv_out}"
 
     echo "  [spirv-val]       ${spv_out#${ROOT_DIR}/}"
-    spirv-val "${spv_out}"
+    spirv-val --target-env vulkan1.2 "${spv_out}"
 done
 
 echo "All ${#SLANG_FILES[@]} Slang shaders compiled and validated cleanly for WGSL and SPIR-V."
