@@ -78,7 +78,7 @@ def eval_pat_cpu(
     return dist, grad
 
 
-def calc_metrics(pred_sdf: np.ndarray, pred_grad: np.ndarray, gt_sdf: np.ndarray, gt_grad: np.ndarray) -> Dict[str, float]:
+def compute_metrics(pred_sdf: np.ndarray, pred_grad: np.ndarray, gt_sdf: np.ndarray, gt_grad: np.ndarray) -> Dict[str, float]:
     rmse = float(np.sqrt(np.mean((pred_sdf - gt_sdf) ** 2)))
     mae = float(np.mean(np.abs(pred_sdf - gt_sdf)))
     gnorm = np.linalg.norm(pred_grad, axis=1)
