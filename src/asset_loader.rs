@@ -93,7 +93,7 @@ impl PatAssetData {
 
     pub fn from_file(path: &Path) -> Result<Self> {
         let bytes = std::fs::read(path)
-            .with_context(|| format!("failed to read PATB {}", path.display()))?;
+            .with_context(|| format!("failed reading PATB asset {}", path.display()))?;
         Self::from_bytes(&bytes)
     }
 
