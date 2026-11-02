@@ -118,3 +118,95 @@
     </div>
   </aside>
 
+  <script type="module">
+    import init, { PatWasmEngine } from "./pkg/pat_sdf_gpu.js";
+
+    const canvas = document.getElementById("pat-canvas");
+    const statusEl = document.getElementById("status");
+    const resizeCanvas = () => {
+      const dpr = (window.devicePixelRatio || 1);
+      canvas.width = Math.max(1, Math.floor(window.innerWidth * dpr));
+      canvas.height = Math.max(1, Math.floor(window.innerHeight * dpr));
+    };
+    resizeCanvas();
+
+    async function boot() {
+      if (!navigator.gpu) {
+        statusEl.textContent = "WebGPU is not available in this browser.";
+        return;
+      }
+      await init();
+      const assetSelect = document.getElementById("asset-select");
+      const resp = await fetch(assetSelect.value);
+      const bytes = new Uint8Array(await resp.arrayBuffer());
+      const engine = await PatWasmEngine.create("pat-canvas", bytes);
+      statusEl.textContent = engine.timestamp_supported()
+        ? "WebGPU active (hardware timestamp-query)"
+        : "WebGPU active (frame-time fallback)";
+
+      window.addEventListener("resize", () => {
+        resizeCanvas();
+        engine.resize(canvas.width, canvas.height);
+      });
+
+      const modeButtons = [0, 1, 2].map((i) => document.getElementById(`btn-mode-${i}`));
+      modeButtons.forEach((btn, idx) => {
+        btn.addEventListener("click", () => {
+          modeButtons.forEach((b) => b.classList.remove("active"));
+          btn.classList.add("active");
+          engine.set_mode(idx);
+        });
+      });
+
+      assetSelect.addEventListener("change", async () => {
+        statusEl.textContent = "Loading .patb...";
+        const r = await fetch(assetSelect.value);
+        engine.load_patb(new Uint8Array(await r.arrayBuffer()));
+        statusEl.textContent = "Asset loaded.";
+      });
+
+      document.getElementById("chk-disp").addEventListener("change", (e) => engine.set_dispersion(e.target.checked));
+      document.getElementById("chk-hud").addEventListener("change", (e) => engine.set_show_hud(e.target.checked));
+      const updateSlice = () => {
+        const ax = parseInt(document.getElementById("slice-axis").value, 10);
+        const off = parseFloat(document.getElementById("rng-slice").value);
+        engine.set_slice(ax, off);
+      };
+      document.getElementById("rng-slice").addEventListener("input", updateSlice);
+      document.getElementById("slice-axis").addEventListener("change", updateSlice);
+
+      let dragging = false, lx = 0, ly = 0;
+      canvas.addEventListener("mousedown", (e) => { dragging = true; lx = e.clientX; ly = e.clientY; });
+      window.addEventListener("mouseup", () => { dragging = false; });
+      window.addEventListener("mousemove", (e) => {
+        if (!dragging) return;
+        engine.orbit(e.clientX - lx, e.clientY - ly);
+        lx = e.clientX; ly = e.clientY;
+      });
+      canvas.addEventListener("wheel", (e) => { e.preventDefault(); engine.zoom(e.deltaY); }, { passive: false });
+
+      let last = performance.now();
+      const frame = (now) => {
+        const dt = (now - last) * 0.001;
+        last = now;
+        engine.render_frame(dt);
+
+        const gpuUs = engine.gpu_us();
+        const queries = engine.query_count();
+        const mq = gpuUs > 0 ? engine.mqueries_per_sec() : (dt > 0 ? (queries / (dt * 1e6)) : 0);
+        document.getElementById("val-us").textContent = gpuUs > 0 ? `${gpuUs.toFixed(1)} us` : `${(dt * 1000).toFixed(2)} ms`;
+        document.getElementById("val-q").textContent = Math.round(queries).toLocaleString();
+        document.getElementById("val-mq").textContent = `${mq.toFixed(2)} Mq/s`;
+        document.getElementById("val-acc").textContent = String(engine.accum_frames());
+        requestAnimationFrame(frame);
+      };
+      requestAnimationFrame(frame);
+    }
+
+    boot().catch((err) => {
+      statusEl.textContent = `Error: ${err}`;
+      console.error(err);
+    });
+  </script>
+</body>
+</html>
