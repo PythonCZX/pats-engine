@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PAT-SDF GPU Engine (WebGPU)</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #080c14;
+      --panel: rgba(13, 19, 31, 0.86);
+      --border: rgba(110, 168, 254, 0.25);
+      --accent: #38bdf8;
+      --text: #e6edf7;
+      --muted: #8fa3bf;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      overflow: hidden;
+      height: 100vh;
+      width: 100vw;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      cursor: grab;
+    }
+    canvas:active { cursor: grabbing; }
+    .hud {
+      position: fixed;
+      top: 16px;
+      right: 16px;
+      width: 310px;
+      background: var(--panel);
+      backdrop-filter: blur(12px);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+      font-size: 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      box-shadow: 0 12px 32px rgba(0,0,0,0.45);
+    }
+    .title { font-weight: 700; font-size: 14px; letter-spacing: 0.02em; }
+    .subtitle { color: var(--muted); font-size: 11px; }
+    .row { display: flex; gap: 6px; flex-wrap: wrap; }
+    button, select, input[type="file"] {
+      background: #121b2c;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 6px 9px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    button.active {
+      background: rgba(56, 189, 248, 0.2);
+      border-color: var(--accent);
+      color: #fff;
+      font-weight: 600;
+    }
+    .stats {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px 10px;
+      background: rgba(6, 10, 18, 0.7);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-variant-numeric: tabular-nums;
+      font-size: 12px;
+    }
+    .stat-label { color: var(--muted); font-size: 11px; }
+    .stat-val { font-weight: 600; }
+    label { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
+    input[type="range"] { flex: 1; }
+    #status { color: #fbbf24; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <canvas id="pat-canvas"></canvas>
+  <aside class="hud">
+    <div>
+      <div class="title">Points as Tori (PAT) SDF Engine</div>
+      <div class="subtitle">Slang -&gt; WGSL/SPIR-V | WebGPU LBVH Traversal</div>
+    </div>
+    <div id="status">Initializing WebGPU...</div>
+    <div class="row">
+      <button id="btn-mode-0" class="active">A: GRIN Lens</button>
+      <button id="btn-mode-1">B: Silk Ribbons</button>
+      <button id="btn-mode-2">C: WoS PDE</button>
+    </div>
+    <div class="row">
+      <select id="asset-select">
+        <option value="../data/patb/torus_100k.patb">Torus (100k tori)</option>
+        <option value="../data/patb/sphere_100k.patb">Sphere (100k tori)</option>
+      </select>
+      <label style="flex:1"><input id="chk-disp" type="checkbox" checked /> Dispersion</label>
+    </div>
+    <label>WoS Slice <input id="rng-slice" type="range" min="-0.8" max="0.8" step="0.02" value="0" /></label>
+    <div class="row">
+      <select id="slice-axis">
+        <option value="0">Slice Z</option>
+        <option value="1">Slice Y</option>
+        <option value="2">Slice X</option>
+      </select>
+      <label style="flex:1"><input id="chk-hud" type="checkbox" checked /> GPU HUD</label>
+    </div>
+    <div class="stats">
+      <div><div class="stat-label">GPU Compute</div><div id="val-us" class="stat-val">-- us</div></div>
+      <div><div class="stat-label">Throughput</div><div id="val-mq" class="stat-val">-- Mq/s</div></div>
+      <div><div class="stat-label">SDF Queries</div><div id="val-q" class="stat-val">--</div></div>
+      <div><div class="stat-label">WoS Accum</div><div id="val-acc" class="stat-val">0</div></div>
+    </div>
+  </aside>
+
