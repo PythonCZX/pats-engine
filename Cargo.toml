@@ -2,7 +2,7 @@
 name = "pat-sdf-gpu"
 version = "0.1.0"
 edition = "2021"
-description = "GPU Points as Tori (PAT) SDF Engine & Non-Surface Visuals (WebGPU + Vulkan)"
+description = "GPU Points as Tori SDF Renderer"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -21,3 +21,19 @@ serde_json = "1.0"
 wgpu = "30.0.1"
 winit = "0.30.13"
 
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+console_error_panic_hook = "0.1"
+js-sys = "0.3"
+wasm-bindgen = "=0.2.129"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+    "Document",
+    "Element",
+    "HtmlCanvasElement",
+    "HtmlElement",
+    "KeyboardEvent",
+    "MouseEvent",
+    "Performance",
+    "WheelEvent",
+    "Window",
+] }
