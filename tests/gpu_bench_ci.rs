@@ -331,5 +331,199 @@ fn image_variance_norm(rgba: &[u8]) -> f64 {
     (sum_sq / n) - mean * mean
 }
 
+fn image_l1_diff_norm(a: &[u8], b: &[u8]) -> f64 {
+    let n = (a.len() / 4 * 3) as f64;
+    let mut acc = 0.0f64;
+    for (pa, pb) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+        for c in 0..3 {
+            acc += ((pa[c] as f64) - (pb[c] as f64)).abs() / 255.0;
+        }
+    }
+    acc / n
+}
 
-fn dummy_tail() {}
+fn verify_modes_headless(device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<ModeRenderMetrics> {
+    let asset = PatAssetData::from_file(Path::new("data/patb/torus_100k.patb"))
+        .expect("load torus_100k.patb");
+    let gpu_asset = asset.upload(device);
+
+    let width = 320u32;
+    let height = 240u32;
+    let mut renderer = PatRenderer::new(
+        device,
+        queue,
+        wgpu::TextureFormat::Rgba8Unorm,
+        width,
+        height,
+        65_536,
+    );
+
+    let out_dir = Path::new("target/ci_renders");
+    std::fs::create_dir_all(out_dir).unwrap();
+
+    let cam1 = CameraState {
+        yaw: 0.45,
+        pitch: 0.35,
+        distance: 2.25,
+        ..Default::default()
+    };
+    let cam2 = CameraState {
+        yaw: 1.85,
+        pitch: -0.25,
+        distance: 2.05,
+        ..Default::default()
+    };
+
+    let modes = [
+        ("mode_a_grin", RenderMode::GrinLensing),
+        ("mode_b_ribbons", RenderMode::RibbonFlow),
+        ("mode_c_wos", RenderMode::WosPde),
+    ];
+
+    let mut results = Vec::new();
+    for (tag, mode) in modes {
+        let mut params = SceneParams::default();
+        params.mode = mode;
+        params.grin_max_steps = 20;
+        params.ribbon_particles = 16_384;
+        params.wos_walks_per_pixel = 3;
+
+        if mode == RenderMode::RibbonFlow {
+            renderer.ribbon.reset();
+        }
+        if mode == RenderMode::WosPde {
+            renderer.wos.reset_accumulation();
+        }
+        let substeps = if mode == RenderMode::RibbonFlow { 8 } else { 1 };
+        // Render 1 warmup + capture so HUD displays current frame telemetry cleanly
+        let img1 = renderer.render_to_rgba8(device, queue, &gpu_asset, &cam1, &params, substeps);
+
+        if mode == RenderMode::WosPde {
+            renderer.wos.reset_accumulation();
+        }
+        let img2 = renderer.render_to_rgba8(device, queue, &gpu_asset, &cam2, &params, substeps);
+
+        image::RgbaImage::from_raw(width, height, img1.clone())
+            .unwrap()
+            .save(out_dir.join(format!("{tag}_angle1.png")))
+            .unwrap();
+        image::RgbaImage::from_raw(width, height, img2.clone())
+            .unwrap()
+            .save(out_dir.join(format!("{tag}_angle2.png")))
+            .unwrap();
+
+        let var1 = image_variance_norm(&img1);
+        let var2 = image_variance_norm(&img2);
+        let diff = image_l1_diff_norm(&img1, &img2);
+
+        assert!(
+            var1 > 0.01 && var2 > 0.01,
+            "{tag} produced low-variance/blank image (var1={var1:.5}, var2={var2:.5})"
+        );
+        assert!(
+            diff > 0.01,
+            "{tag} angle1 == angle2 static image check failed (diff={diff:.5})"
+        );
+        assert!(
+            renderer.profiler.last_query_count > 0,
+            "{tag} reported 0 atomic SDF queries!"
+        );
+
+        results.push(ModeRenderMetrics {
+            mode: tag.to_string(),
+            angle1_variance: var1,
+            angle2_variance: var2,
+            frame_diff_l1: diff,
+            gpu_us: renderer.profiler.last_gpu_us,
+            atomic_query_count: renderer.profiler.last_query_count,
+        });
+    }
+    results
+}
+
+#[test]
+fn test_gpu_pat_sdf_accuracy_scaling_and_modes() {
+    let (info, device, queue) = create_headless_device();
+    assert!(
+        device.features().contains(wgpu::Features::TIMESTAMP_QUERY),
+        "Vulkan device must support TIMESTAMP_QUERY for honest GPU microsecond telemetry"
+    );
+
+    let sphere_10k = eval_patb_on_gpu(
+        &device,
+        &queue,
+        Path::new("data/patb/sphere_100k.patb"),
+        Path::new("data/fixtures/sphere_gt_10k.json"),
+        16,
+    );
+    assert!(sphere_10k.rmse < 1e-3, "sphere RMSE {} >= 1e-3", sphere_10k.rmse);
+    assert!(
+        sphere_10k.mean_eikonal_error < 0.05,
+        "sphere eikonal error {} >= 0.05",
+        sphere_10k.mean_eikonal_error
+    );
+    assert_eq!(sphere_10k.atomic_query_count, 10_000);
+
+    let torus_10k = eval_patb_on_gpu(
+        &device,
+        &queue,
+        Path::new("data/patb/torus_100k.patb"),
+        Path::new("data/fixtures/torus_gt_10k.json"),
+        16,
+    );
+    assert!(torus_10k.rmse < 1e-3, "torus RMSE {} >= 1e-3", torus_10k.rmse);
+    assert!(
+        torus_10k.mean_eikonal_error < 0.05,
+        "torus eikonal error {} >= 0.05",
+        torus_10k.mean_eikonal_error
+    );
+    assert_eq!(torus_10k.atomic_query_count, 10_000);
+
+    // Anti-Brute-Force Check (Scaling Gate): 100k queries on 50k vs 500k point cloud
+    let s50k = eval_patb_on_gpu(
+        &device,
+        &queue,
+        Path::new("data/patb/sphere_50k.patb"),
+        Path::new("data/fixtures/sphere_gt_100k.json"),
+        16,
+    );
+    let s500k = eval_patb_on_gpu(
+        &device,
+        &queue,
+        Path::new("data/patb/sphere_500k.patb"),
+        Path::new("data/fixtures/sphere_gt_100k.json"),
+        16,
+    );
+    assert!(s50k.rmse < 1e-3 && s500k.rmse < 1e-3);
+    assert!(s50k.gpu_us > 0.0 && s500k.gpu_us > 0.0);
+    let ratio = s500k.gpu_us / s50k.gpu_us;
+    assert!(
+        ratio < 4.0,
+        "sub-linear LBVH scaling failed: t_500k ({:.1} us) / t_50k ({:.1} us) = {:.2} >= 3.5",
+        s500k.gpu_us,
+        s50k.gpu_us,
+        ratio
+    );
+
+    // Anti-Static-Image Check (Mode Verification)
+    let mode_verification = verify_modes_headless(&device, &queue);
+
+    let report = QaReport {
+        adapter_name: info.name,
+        backend: format!("{:?}", info.backend),
+        timestamp_query_supported: true,
+        sphere_10k,
+        torus_10k,
+        scaling_100k_queries: ScalingMetrics {
+            num_queries: 100_000,
+            t_50k_us: s50k.gpu_us,
+            t_500k_us: s500k.gpu_us,
+            ratio_500k_over_50k: ratio,
+            qps_500k_mqueries_per_sec: s500k.mqueries_per_sec,
+        },
+        mode_verification,
+    };
+    let json = serde_json::to_string_pretty(&report).unwrap();
+    println!("{json}");
+    std::fs::write("qa_report.json", json).expect("write qa_report.json");
+}
