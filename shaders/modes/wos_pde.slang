@@ -210,3 +210,24 @@ void wos_walk_commit(uint3 tid : SV_DispatchThreadID) {
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
+void wos_shade(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= g_wparams.width || tid.y >= g_wparams.height) {
+        return;
+    }
+    uint idx = tid.y * g_wparams.width + tid.x;
+    WosPixelState st = g_wos_states[idx];
+
+    // Deep charcoal background (#0B0E14 in sRGB ~ 0.0038 linear)
+    float3 bg_col = float3(0.0038, 0.0052, 0.0085);
+    float3 fresh_rgb = bg_col;
+
+    if (st.hit_phi0.w >= -500.0) {
+        float3 hit = st.hit_phi0.xyz;
+        float phi0 = st.hit_phi0.w;
+        float u_scalar = st.walk_accum.x / max(st.walk_accum.w, 1.0);
+        float dist_fade = smoothstep(1.75, 0.95, length(hit));
+        float3 field_col = magma_colormap(u_scalar);
+        fresh_rgb = lerp(bg_col, field_col, smoothstep(1.75, 0.95, length(hit)));
+    }
+    g_accum_curr.Store(tid.xy, float4(fresh_rgb, 1.0));
+}
