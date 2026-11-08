@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-const RING_SLOTS: usize = 2;
+const RING_SLOTS: usize = 4;
 
 #[derive(Clone, Copy, Default)]
 pub struct TelemetrySnapshot {
