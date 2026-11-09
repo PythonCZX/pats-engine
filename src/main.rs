@@ -34,7 +34,7 @@ struct Cli {
     #[arg(long, default_value_t = 640)]
     height: u32,
 
-    #[arg(long, default_value_t = 0.55)]
+    #[arg(long, default_value_t = 0.55, allow_hyphen_values = true)]
     yaw: f32,
 
     #[arg(long, default_value_t = 0.32, allow_hyphen_values = true)]
@@ -151,7 +151,7 @@ fn run_headless(cli: &Cli, out_path: &PathBuf) -> Result<()> {
         1
     };
     if params.mode == RenderMode::WosPde {
-        let frames = cli.wos_frames.max(1);
+        let frames = 1u32;
         for _ in 0..(frames - 1) {
             let _ = renderer.render_to_rgba8(&device, &queue, &gpu_asset, &camera, &params, 1);
         }
