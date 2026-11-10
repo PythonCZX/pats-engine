@@ -17,8 +17,8 @@ from scipy.spatial import cKDTree
 DEFAULT_MODEL_PATH = Path(__file__).resolve().parent / "models" / "FundamentalFormPredictor.pkl"
 PATB_MAGIC = b"PATB"
 PATB_VERSION = 1
-LEAF_SIZE = 8
-MAX_TORUS_RADIUS = 40.0
+LEAF_SIZE = 16
+MAX_TORUS_RADIUS = 50.0
 
 
 # ---------------------------------------------------------------------------
