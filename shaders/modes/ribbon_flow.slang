@@ -169,7 +169,7 @@ RibbonVSOut vs_ribbon(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     float taper = sin(clamp(along, 0.02, 0.98) * 3.14159265);
     float age_fade = clamp(st.pos_age.w / 0.15, 0.0, 1.0) * clamp((g_rparams.max_age - st.pos_age.w) / 0.25, 0.0, 1.0);
     float seg_len = length(tr.pts[0].xyz - tr.pts[7].xyz);
-    float valid_len = 1.0;
+    float valid_len = (seg_len < 0.22) ? 1.0 : 0.0;
     float half_w = g_rparams.ribbon_width * taper * (0.35 + 0.65 * age_fade) * valid_len;
 
     float3 world_pos = p + side_vec * (side * half_w);
@@ -206,7 +206,7 @@ float4 fs_ribbon(RibbonVSOut inp) : SV_Target0 {
 
     // Curvature-mapped silk palette: electric cyan (#00E5FF) on smooth surfaces -> warm amber/gold (#FFB300) on ridges
     float curv_t = clamp(
-        smoothstep(0.910, 0.9990, abs(inp.curvature)) * 0.78 + smoothstep(0.25, 0.96, inp.curvature) * 0.28,
+        smoothstep(0.55, 0.96, abs(inp.curvature)) * 0.78 + smoothstep(0.25, 0.96, inp.curvature) * 0.28,
         0.0,
         1.0
     );
