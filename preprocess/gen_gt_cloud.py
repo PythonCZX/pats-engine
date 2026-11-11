@@ -11,9 +11,9 @@ from pathlib import Path
 import numpy as np
 
 
-SPHERE_RADIUS = 0.5
+SPHERE_RADIUS = 0.6
 TORUS_MAJOR_R = 0.5
-TORUS_MINOR_R = 0.2
+TORUS_MINOR_R = 0.18
 
 
 def write_binary_ply(path: Path, points: np.ndarray, normals: np.ndarray) -> None:
