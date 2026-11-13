@@ -14,7 +14,7 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 #[derive(Parser, Debug)]
-#[command(name = "pat-sdf-gpu", about = "GPU Points as Tori (PAT) SDF Engine")]
+#[command(name = "pat-sdf", about = "GPU Points as Tori (PAT) SDF Engine")]
 struct Cli {
     /// Path to .patb primitive + LBVH asset
     #[arg(long, default_value = "data/patb/torus_100k.patb")]
@@ -151,7 +151,7 @@ fn run_headless(cli: &Cli, out_path: &PathBuf) -> Result<()> {
         1
     };
     if params.mode == RenderMode::WosPde {
-        let frames = 1u32;
+        let frames = cli.wos_frames.max(1);
         for _ in 0..(frames - 1) {
             let _ = renderer.render_to_rgba8(&device, &queue, &gpu_asset, &camera, &params, 1);
         }
