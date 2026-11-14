@@ -14,7 +14,7 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 #[derive(Parser, Debug)]
-#[command(name = "pat-sdf", about = "GPU Points as Tori (PAT) SDF Engine")]
+#[command(name = "pat-sdf-gpu", about = "GPU Points as Tori (PAT) SDF Engine")]
 struct Cli {
     /// Path to .patb primitive + LBVH asset
     #[arg(long, default_value = "data/patb/torus_100k.patb")]
@@ -76,7 +76,7 @@ struct Cli {
 
 fn parse_mode(s: &str) -> RenderMode {
     match s.to_ascii_lowercase().as_str() {
-        "b" | "1" | "ribbon" | "ribbons" => RenderMode::RibbonFlow,
+        "b" | "1" => RenderMode::RibbonFlow,
         "c" | "2" | "wos" | "pde" => RenderMode::WosPde,
         _ => RenderMode::GrinLensing,
     }
