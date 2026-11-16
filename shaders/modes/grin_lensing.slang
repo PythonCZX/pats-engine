@@ -60,7 +60,7 @@ float3 sample_hdri(float3 dir) {
     float grid_v = abs(frac((asin(clamp(y, -1.0, 1.0)) + 1.5707963) / 0.26179939 + 0.5) - 0.5);
     float line_u = smoothstep(0.042, 0.010, grid_u);
     float line_v = smoothstep(0.042, 0.010, grid_v);
-    float grid = max(line_u, line_v) * 0.25;
+    float grid = max(line_u, line_v) * 0.42;
 
     float horizon_band = exp(-abs(y) * 24.0) * 0.55;
     return sky
