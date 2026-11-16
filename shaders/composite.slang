@@ -82,8 +82,10 @@ float4 fs_main(VSOut inp) : SV_Target0 {
 
     // ACES Filmic tone mapping + sRGB curve
     float3 ldr = pow(aces_filmic(hdr), float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
-    float2 v_uv = inp.uv * 2.0 - 1.0;
-    ldr *= clamp(1.0 - 0.12 * dot(v_uv, v_uv), 0.75, 1.0);
+    if ((g_cparams.flags & 1u) != 0u) {
+        float2 v_uv = inp.uv * 2.0 - 1.0;
+        ldr *= clamp(1.0 - 0.12 * dot(v_uv, v_uv), 0.75, 1.0);
+    }
 
     // Subtle GPU hardware telemetry HUD strip in top-left (active when flags & 1 != 0)
     if ((g_cparams.flags & 1u) != 0u) {
