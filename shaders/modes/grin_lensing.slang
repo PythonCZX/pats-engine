@@ -44,7 +44,7 @@ float3 sample_hdri(float3 dir) {
 
     // High-contrast dark architectural studio HDRI (#07090D-#0B0E14 floor) for unmistakable ray bending
     float3 zenith = float3(0.003, 0.006, 0.014);
-    float3 horizon = float3(0.025, 0.042, 0.085);
+    float3 horizon = float3(0.018, 0.030, 0.062);
     float3 nadir = float3(0.002, 0.003, 0.006);
     float3 sky = (y >= 0.0)
         ? lerp(horizon, zenith, pow(clamp(y, 0.0, 1.0), 0.55))
@@ -60,7 +60,7 @@ float3 sample_hdri(float3 dir) {
     float grid_v = abs(frac((asin(clamp(y, -1.0, 1.0)) + 1.5707963) / 0.26179939 + 0.5) - 0.5);
     float line_u = smoothstep(0.042, 0.010, grid_u);
     float line_v = smoothstep(0.042, 0.010, grid_v);
-    float grid = max(line_u, line_v) * 0.42;
+    float grid = max(line_u, line_v) * 0.25;
 
     float horizon_band = exp(-abs(y) * 24.0) * 0.55;
     return sky
