@@ -161,7 +161,8 @@ void wos_step(uint3 tid : SV_DispatchThreadID) {
     }
 
     float3 x = st.walker_active.xyz;
-    float d1 = 0.0;
+    float d1 = eval_pat_1nn_dist(x, g_bvh_nodes, g_points_h, g_wparams.num_nodes);
+    g_counters[0].add(1u);
 
     float eps = g_wparams.slice_normal.w;
     if (d1 < eps * 2.5) {
@@ -224,7 +225,7 @@ void wos_shade(uint3 tid : SV_DispatchThreadID) {
         float3 hit = st.hit_phi0.xyz;
         float phi0 = st.hit_phi0.w;
         float u_scalar = st.walk_accum.x / max(st.walk_accum.w, 1.0);
-        float dist_fade = smoothstep(1.75, 0.95, length(hit));
+        float dist_fade = smoothstep(1.80, 0.90, length(hit));
         float3 field_col = magma_colormap(u_scalar * (phi0 < 0.0 ? 1.12 : 0.95));
 
         // Crisp thin equipotential contour lines radiating smoothly outward
