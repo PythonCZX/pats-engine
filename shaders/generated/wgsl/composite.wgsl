@@ -166,6 +166,7 @@ struct pixelInput_0
 };
 
 @fragment
+// fragment entry
 fn fs_main( _S11 : pixelInput_0, @builtin(position) pos_1 : vec4<f32>) -> pixelOutput_0
 {
     var _S12 : vec2<f32> = pos_1.xy;
