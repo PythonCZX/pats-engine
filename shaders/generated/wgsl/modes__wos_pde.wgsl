@@ -942,7 +942,6 @@ fn magma_colormap_0( t_in_0 : f32) -> vec3<f32>
 
 @compute
 @workgroup_size(8, 8, 1)
-// shade pass
 fn wos_shade(@builtin(global_invocation_id) tid_4 : vec3<u32>)
 {
     var _S56 : u32 = tid_4.x;
