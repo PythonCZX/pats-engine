@@ -76,7 +76,7 @@ struct Cli {
 
 fn parse_mode(s: &str) -> RenderMode {
     match s.to_ascii_lowercase().as_str() {
-        "b" | "1" => RenderMode::RibbonFlow,
+        "b" | "1" | "ribbon" | "ribbons" => RenderMode::RibbonFlow,
         "c" | "2" | "wos" | "pde" => RenderMode::WosPde,
         _ => RenderMode::GrinLensing,
     }
@@ -127,7 +127,7 @@ fn run_headless(cli: &Cli, out_path: &PathBuf) -> Result<()> {
         wgpu::TextureFormat::Rgba8Unorm,
         cli.width,
         cli.height,
-        cli.particles.max(65_536),
+        cli.particles.max(32_768),
     );
     let camera = CameraState {
         yaw: cli.yaw,
