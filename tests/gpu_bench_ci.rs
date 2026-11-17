@@ -331,7 +331,7 @@ fn image_variance_norm(rgba: &[u8]) -> f64 {
     (sum_sq / n) - mean * mean
 }
 
-fn image_l1_diff_norm(a: &[u8], b: &[u8]) -> f64 {
+fn img_diff_norm(a: &[u8], b: &[u8]) -> f64 {
     let n = (a.len() / 4 * 3) as f64;
     let mut acc = 0.0f64;
     for (pa, pb) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
@@ -498,7 +498,7 @@ fn test_gpu_pat_sdf_accuracy_scaling_and_modes() {
     assert!(s50k.gpu_us > 0.0 && s500k.gpu_us > 0.0);
     let ratio = s500k.gpu_us / s50k.gpu_us;
     assert!(
-        ratio < 4.0,
+        ratio < 3.5,
         "sub-linear LBVH scaling failed: t_500k ({:.1} us) / t_50k ({:.1} us) = {:.2} >= 3.5",
         s500k.gpu_us,
         s50k.gpu_us,
