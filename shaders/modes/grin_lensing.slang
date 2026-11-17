@@ -159,6 +159,16 @@ void grin_step(uint3 tid : SV_DispatchThreadID) {
     float3 x = st.pos_rem.xyz;
     float3 p = st.mom_caustic.xyz;
 
+    // Fast 1-NN LBVH check outside the refractive shell to skip full k-NN torus blend in empty air
+    float d1 = eval_pat_1nn_dist(x, g_bvh_nodes, g_points_h, g_params.num_nodes);
+    if (d1 > g_params.bbox_min_tau.w * 1.4) {
+        g_counters[0].add(1u);
+        float ds_far = clamp(d1 * 0.55, g_params.step_size, 0.22);
+        st.pos_rem = float4(x + ds_far * normalize(p), st.pos_rem.w - ds_far);
+        g_states[idx] = st;
+        return;
+    }
+
     SDFSample s = eval_pat_sdf(
         x, g_tori, g_bvh_nodes, g_points_h,
         g_params.num_nodes, g_params.lambda_scale, g_params.k_neighbors
