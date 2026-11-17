@@ -248,6 +248,72 @@ public SDFSample eval_pat_sdf(
     return result;
 }
 
+public float eval_pat_1nn_dist(
+    float3 q,
+    StructuredBuffer<BVHNode> bvh_nodes,
+    StructuredBuffer<float4> points_h,
+    uint num_nodes
+) {
+    if (num_nodes == 0u) {
+        return 1.0;
+    }
+    uint stack[PAT_STACK_CAP];
+    float stack_d2[PAT_STACK_CAP];
+    int sp = 0;
+    BVHNode root = bvh_nodes[0u];
+    stack[sp] = 0u;
+    stack_d2[sp] = point_aabb_dist_sq(q, root.aabb_min, root.aabb_max);
+    sp++;
+
+    float best_d2 = 1e30;
+    while (sp > 0) {
+        sp--;
+        uint node_idx = stack[sp];
+        float node_d2 = stack_d2[sp];
+        if (node_d2 < best_d2) {
+            BVHNode node = bvh_nodes[node_idx];
+            if ((node.right_or_count & PAT_LEAF_BIT) != 0u) {
+                uint start = node.left_or_start;
+                uint prim_count = node.right_or_count & 0x7FFFFFFFu;
+                for (uint i = 0u; i < prim_count; ++i) {
+                    float3 diff = q - points_h[start + i].xyz;
+                    best_d2 = min(best_d2, dot(diff, diff));
+                }
+            } else {
+                uint left_idx = node.left_or_start;
+                uint right_idx = node.right_or_count;
+                BVHNode ln = bvh_nodes[left_idx];
+                BVHNode rn = bvh_nodes[right_idx];
+                float d2_l = point_aabb_dist_sq(q, ln.aabb_min, ln.aabb_max);
+                float d2_r = point_aabb_dist_sq(q, rn.aabb_min, rn.aabb_max);
+                if (d2_l < d2_r) {
+                    if (d2_r < best_d2 && sp < int(PAT_STACK_CAP)) {
+                        stack[sp] = right_idx;
+                        stack_d2[sp] = d2_r;
+                        sp++;
+                    }
+                    if (d2_l < best_d2 && sp < int(PAT_STACK_CAP)) {
+                        stack[sp] = left_idx;
+                        stack_d2[sp] = d2_l;
+                        sp++;
+                    }
+                } else {
+                    if (d2_l < best_d2 && sp < int(PAT_STACK_CAP)) {
+                        stack[sp] = left_idx;
+                        stack_d2[sp] = d2_l;
+                        sp++;
+                    }
+                    if (d2_r < best_d2 && sp < int(PAT_STACK_CAP)) {
+                        stack[sp] = right_idx;
+                        stack_d2[sp] = d2_r;
+                        sp++;
+                    }
+                }
+            }
+        }
+    }
+    return sqrt(max(best_d2, 0.0));
+}
 
 [[vk::binding(10, 0)]] ConstantBuffer<EvalConfig> g_cfg;
 [[vk::binding(11, 0)]] StructuredBuffer<TorusPrimitive> g_tori;
