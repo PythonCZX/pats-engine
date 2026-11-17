@@ -225,7 +225,7 @@ void wos_shade(uint3 tid : SV_DispatchThreadID) {
         float3 hit = st.hit_phi0.xyz;
         float phi0 = st.hit_phi0.w;
         float u_scalar = st.walk_accum.x / max(st.walk_accum.w, 1.0);
-        float dist_fade = smoothstep(1.80, 0.90, length(hit));
+        float dist_fade = smoothstep(1.75, 0.95, length(hit));
         float3 field_col = magma_colormap(u_scalar * (phi0 < 0.0 ? 1.12 : 0.95));
 
         // Crisp thin equipotential contour lines radiating smoothly outward
