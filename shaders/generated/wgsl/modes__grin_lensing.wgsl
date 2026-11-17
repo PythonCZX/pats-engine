@@ -922,6 +922,7 @@ fn grin_channel_store(@builtin(global_invocation_id) tid_2 : vec3<u32>)
 
 @compute
 @workgroup_size(8, 8, 1)
+// shade pass
 fn grin_shade(@builtin(global_invocation_id) tid_3 : vec3<u32>)
 {
     var _S49 : u32 = tid_3.x;
