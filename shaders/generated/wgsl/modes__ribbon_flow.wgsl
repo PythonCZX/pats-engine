@@ -828,6 +828,7 @@ struct pixelInput_0
 };
 
 @fragment
+// ribbon fragment
 fn fs_ribbon( _S53 : pixelInput_0, @builtin(position) pos_1 : vec4<f32>) -> pixelOutput_0
 {
     var V_0 : vec3<f32> = normalize(g_rparams_0.cam_pos_0.xyz - _S53.world_pos_2);
