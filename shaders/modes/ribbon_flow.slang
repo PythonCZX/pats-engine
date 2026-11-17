@@ -194,7 +194,7 @@ float4 fs_ribbon(RibbonVSOut inp) : SV_Target0 {
     float3 H1 = normalize(L1 + V);
     float t_dot_h1 = dot(T, H1);
     float sin_th1 = sqrt(max(1.0 - t_dot_h1 * t_dot_h1, 0.0));
-    float spec1 = pow(sin_th1, 48.0) * 0.95;
+    float spec1 = pow(sin_th1, 24.0) * 0.95;
 
     float3 H2 = normalize(L2 + V);
     float t_dot_h2 = dot(T, H2);
@@ -206,7 +206,7 @@ float4 fs_ribbon(RibbonVSOut inp) : SV_Target0 {
 
     // Curvature-mapped silk palette: electric cyan (#00E5FF) on smooth surfaces -> warm amber/gold (#FFB300) on ridges
     float curv_t = clamp(
-        smoothstep(0.55, 0.96, abs(inp.curvature)) * 0.78 + smoothstep(0.25, 0.96, inp.curvature) * 0.28,
+        smoothstep(0.910, 0.9990, abs(inp.curvature)) * 0.78 + smoothstep(0.25, 0.96, inp.curvature) * 0.28,
         0.0,
         1.0
     );
