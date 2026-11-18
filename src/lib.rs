@@ -28,7 +28,6 @@ mod wasm_app {
 
     #[wasm_bindgen]
     impl PatWasmEngine {
-        /// Create engine instance
         pub async fn create(canvas_id: &str, patb_bytes: &[u8]) -> Result<PatWasmEngine, JsValue> {
             console_error_panic_hook::set_once();
 
