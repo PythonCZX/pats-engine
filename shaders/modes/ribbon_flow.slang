@@ -194,7 +194,7 @@ float4 fs_ribbon(RibbonVSOut inp) : SV_Target0 {
     float3 H1 = normalize(L1 + V);
     float t_dot_h1 = dot(T, H1);
     float sin_th1 = sqrt(max(1.0 - t_dot_h1 * t_dot_h1, 0.0));
-    float spec1 = pow(sin_th1, 32.0) * 1.1;
+    float spec1 = pow(sin_th1, 48.0) * 0.95;
 
     float3 H2 = normalize(L2 + V);
     float t_dot_h2 = dot(T, H2);
