@@ -1,5 +1,6 @@
 /target/
 /pkg/
+/web/pkg/
 /dist/
 *.png
 qa_report.json
