@@ -98,7 +98,6 @@ public float3 curl_noise(float3 p) {
 
 [[vk::binding(20, 0)]] RWStructuredBuffer<float4> g_noise_out;
 
-// Curl-noise pass
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void noise_probe(uint3 tid : SV_DispatchThreadID) {
