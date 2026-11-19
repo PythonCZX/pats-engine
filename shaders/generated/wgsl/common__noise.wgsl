@@ -1,5 +1,6 @@
 @binding(20) @group(0) var<storage, read_write> g_noise_out_0 : array<vec4<f32>>;
 
+// generated
 fn permute4_0( x_0 : vec4<f32>) -> vec4<f32>
 {
     return (((((x_0 * vec4<f32>(34.0f) + vec4<f32>(1.0f)) * x_0)) % ((vec4<f32>(289.0f)))));
