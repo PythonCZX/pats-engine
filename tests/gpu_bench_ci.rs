@@ -331,7 +331,7 @@ fn image_variance_norm(rgba: &[u8]) -> f64 {
     (sum_sq / n) - mean * mean
 }
 
-fn img_diff_norm(a: &[u8], b: &[u8]) -> f64 {
+fn image_l1_diff_norm(a: &[u8], b: &[u8]) -> f64 {
     let n = (a.len() / 4 * 3) as f64;
     let mut acc = 0.0f64;
     for (pa, pb) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
