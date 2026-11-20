@@ -116,7 +116,7 @@ impl Default for SceneParams {
     fn default() -> Self {
         Self {
             mode: RenderMode::GrinLensing,
-            k_neighbors: 12,
+            k_neighbors: 16,
             time: 0.0,
             show_hud: true,
             dispersion_enabled: true,
