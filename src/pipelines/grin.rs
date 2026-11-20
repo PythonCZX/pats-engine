@@ -295,7 +295,7 @@ impl GrinPipeline {
                 cpass.dispatch_workgroups(wg_x, wg_y, 1);
             }
 
-            let steps = params.grin_max_steps.clamp(8, 36);
+            let steps = params.grin_max_steps.clamp(8, 48);
             for _ in 0..steps {
                 let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("grin_step_pass"),
