@@ -1,3 +1,4 @@
+// WebGPU + Vulkan PAT-SDF engine
 pub mod asset_loader;
 pub mod pipelines;
 pub mod profiler;
