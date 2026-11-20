@@ -2,7 +2,7 @@
 name = "pat-sdf-gpu"
 version = "0.1.0"
 edition = "2021"
-description = "GPU Points as Tori SDF Renderer"
+description = "GPU Points as Tori (PAT) SDF Engine & Non-Surface Visuals (WebGPU + Vulkan)"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
