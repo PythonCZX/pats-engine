@@ -304,7 +304,7 @@ impl WosPipeline {
             k_neighbors: params.k_neighbors,
             lambda_scale: asset.header.lambda_scale,
             walks_per_pixel: walks,
-            max_walk_steps: 11,
+            max_walk_steps: 10,
             frame_index: self.frame_index,
             accum_count: self.accum_count,
             time: params.time,
