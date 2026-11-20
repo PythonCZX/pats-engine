@@ -429,7 +429,7 @@ impl RibbonPipeline {
         });
 
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("ribbon_pass"),
+            label: Some("ribbon_render_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: out_hdr_view,
                 depth_slice: None,
