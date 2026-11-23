@@ -127,7 +127,7 @@ fn run_headless(cli: &Cli, out_path: &PathBuf) -> Result<()> {
         wgpu::TextureFormat::Rgba8Unorm,
         cli.width,
         cli.height,
-        cli.particles.max(32_768),
+        cli.particles.max(65_536),
     );
     let camera = CameraState {
         yaw: cli.yaw,
