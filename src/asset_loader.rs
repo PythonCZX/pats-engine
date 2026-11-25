@@ -57,7 +57,7 @@ impl PatAssetData {
             bail!("Invalid PATB magic: {:?}", header.magic);
         }
         if header.version != PATB_VERSION {
-            bail!("Unsupported .patb version: {}", header.version);
+            bail!("Unsupported PATB version: {}", header.version);
         }
 
         let n_tori = header.num_tori as usize;

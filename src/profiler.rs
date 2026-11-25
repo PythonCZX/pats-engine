@@ -104,7 +104,6 @@ impl GpuProfiler {
         self.supports_timestamps
     }
 
-    /// Returns atomic query counter buffer
     pub fn counter_buffer(&self) -> &wgpu::Buffer {
         &self.counter_buffer
     }
