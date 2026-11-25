@@ -18,7 +18,7 @@ DEFAULT_MODEL_PATH = Path(__file__).resolve().parent / "models" / "FundamentalFo
 PATB_MAGIC = b"PATB"
 PATB_VERSION = 1
 LEAF_SIZE = 8
-MAX_TORUS_RADIUS = 48.0
+MAX_TORUS_RADIUS = 50.0
 
 
 # ---------------------------------------------------------------------------

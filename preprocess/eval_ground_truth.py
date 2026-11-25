@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# ground truth eval
 """Evaluate PAT SDF accuracy & density-shift stress tests against analytical ground truth."""
 
 from __future__ import annotations

@@ -12,7 +12,7 @@ import numpy as np
 
 
 SPHERE_RADIUS = 0.6
-TORUS_MAJOR_R = 0.500
+TORUS_MAJOR_R = 0.5
 TORUS_MINOR_R = 0.2
 
 
