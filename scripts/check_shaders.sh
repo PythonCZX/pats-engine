@@ -20,7 +20,7 @@ if [[ ${#SLANG_FILES[@]} -eq 0 ]]; then
     exit 1
 fi
 
-echo "Checking Slang shaders..."
+echo "Checking ${#SLANG_FILES[@]} Slang shader(s)..."
 for src in "${SLANG_FILES[@]}"; do
     rel="${src#${SHADER_DIR}/}"
     stem="${rel%.slang}"
