@@ -458,7 +458,7 @@ fn test_gpu_pat_sdf_accuracy_scaling_and_modes() {
     );
     assert!(sphere_10k.rmse < 1e-3, "sphere RMSE {} >= 1e-3", sphere_10k.rmse);
     assert!(
-        sphere_10k.mean_eikonal_error < 0.06,
+        sphere_10k.mean_eikonal_error < 0.05,
         "sphere eikonal error {} >= 0.05",
         sphere_10k.mean_eikonal_error
     );
