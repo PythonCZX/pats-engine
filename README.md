@@ -13,7 +13,7 @@ Validated for SDF accuracy [eikonality](https://en.wikipedia.org/wiki/Eikonal_eq
 * Rust 1.80+ (with `wasm32-unknown-unknown` target for WebGPU builds)
 * Slang compiler (`slangc`)
 * Python 3.10+ (for offline `.ply` to `.patb` preprocessing)
-* WebGPU-capable browser or Vulkan 1.2 GPU
+* WebGPU-capable browser or Vulkan 1.2+ GPU
 
 ## Usage
 
