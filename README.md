@@ -6,7 +6,7 @@
 
 PATS Engine is built in Rust with `wgpu` and Slang shaders compiling to WGSL (for the WebGPU target) and SPIR-V (for the Vulkan target), It is also built on Python torus-fitting and Morton LBVH construction.
 
-Validated for SDF accuracy [eikonality](https://en.wikipedia.org/wiki/Eikonal_equation), sub-linear spatial query scaling with point-cloud size, and WGSL/SPIR-V parity.
+Validated for SDF accuracy, [eikonality](https://en.wikipedia.org/wiki/Eikonal_equation), sub-linear spatial query scaling with point-cloud size, and WGSL/SPIR-V parity.
 
 ## Requirements
 
